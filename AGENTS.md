@@ -11,3 +11,7 @@ Five default roles, each label string equal to its name: `needs-triage`, `needs-
 ### Domain docs
 
 Single-context: one `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### TRTC answer comparison
+
+When evaluating customer-facing TRTC answers or verifying #25, see [TRTC answer comparison](docs/agents/trtc-answer-comparison.md) for the real onboarding question and the official Tencent Cloud MCP comparison procedure.
