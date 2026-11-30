@@ -298,17 +298,25 @@ export async function openCustomerTicket(letter: { customer: string; body: strin
   return ticket;
 }
 
+function customerTicketUrl(ticketId: string, credential: string) {
+  return "/api/customer-tickets/" + encodeURIComponent(ticketId) + "/" + encodeURIComponent(credential);
+}
+
+export function subscribeToCustomerTicket(ticketId: string, credential: string, refresh: () => void) {
+  const events = new EventSource(customerTicketUrl(ticketId, credential) + "/events");
+  events.addEventListener("ready", refresh);
+  events.addEventListener("updated", refresh);
+  return () => events.close();
+}
+
 export async function fetchCustomerTicket(ticketId: string, credential: string, signal?: AbortSignal) {
-  const response = await fetch(
-    "/api/customer-tickets/" + encodeURIComponent(ticketId) + "/" + encodeURIComponent(credential),
-    { cache: "no-store", signal },
-  );
+  const response = await fetch(customerTicketUrl(ticketId, credential), { cache: "no-store", signal });
   return customerTicket(response, "Could not load ticket");
 }
 
 export async function appendCustomerMessage(ticketId: string, credential: string, body: string) {
   const response = await fetch(
-    "/api/customer-tickets/" + encodeURIComponent(ticketId) + "/" + encodeURIComponent(credential) + "/messages",
+    customerTicketUrl(ticketId, credential) + "/messages",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },

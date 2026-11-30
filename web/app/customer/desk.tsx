@@ -7,6 +7,7 @@ import { DeskFrame } from "../frame";
 import { ReplyCitation } from "../reply-citation";
 import {
   appendCustomerMessage, fetchCustomerTicket, LetterSubmissionError, openCustomerTicket, readWithTimeout,
+  subscribeToCustomerTicket,
   type CustomerTicket as CustomerRecord, type Reply,
 } from "../../lib/tickets";
 
@@ -189,31 +190,43 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
     if (view.status !== "ready") return;
     const controller = new AbortController();
     let refreshing = false;
+    let refreshAgain = false;
     let timer = 0;
 
     async function refresh() {
-      if (controller.signal.aborted || refreshing || document.visibilityState === "hidden") return;
-      refreshing = true;
-      try {
-        const ticket = await readWithTimeout(controller.signal, (signal) => fetchCustomerTicket(ticketId, credential, signal));
-        if (controller.signal.aborted || !ticket) return;
-        setView((current) => {
-          if (current.status !== "ready" || olderThan(current.ticket, ticket) || sameConversation(current.ticket, ticket)) {
-            return current;
-          }
-          return { status: "ready", ticket };
-        });
-      } catch {
-        // A missed refresh leaves the conversation already on screen.
-      } finally {
-        refreshing = false;
+      if (controller.signal.aborted) return;
+      if (refreshing) {
+        refreshAgain = true;
+        return;
       }
+      refreshing = true;
+      do {
+        refreshAgain = false;
+        try {
+          const ticket = await readWithTimeout(controller.signal, (signal) => fetchCustomerTicket(ticketId, credential, signal));
+          if (!controller.signal.aborted && ticket) {
+            setView((current) => {
+              if (current.status !== "ready" || olderThan(current.ticket, ticket) || sameConversation(current.ticket, ticket)) {
+                return current;
+              }
+              return { status: "ready", ticket };
+            });
+          }
+        } catch {
+          // A missed refresh leaves the conversation already on screen.
+        }
+      } while (refreshAgain && !controller.signal.aborted);
+      refreshing = false;
+    }
+
+    async function refreshWhenVisible() {
+      if (document.visibilityState === "visible") await refresh();
     }
 
     function schedule() {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        void refresh().finally(() => {
+        void refreshWhenVisible().finally(() => {
           if (!controller.signal.aborted) schedule();
         });
       }, refreshDelayMs);
@@ -227,9 +240,12 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
       });
     }
 
+    const unsubscribe = subscribeToCustomerTicket(ticketId, credential, refresh);
+    // Poll while system replies and customer messages still rely on the existing refresh path.
     schedule();
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      unsubscribe();
       controller.abort();
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);

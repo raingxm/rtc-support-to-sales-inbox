@@ -136,8 +136,15 @@ test("checks a new letter against the source before adding it to the queue", asy
   await expect(queue.getByRole("button")).toHaveCount(before.length);
 
   await message.fill(body);
+  const accepted = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/tickets" && response.request().method() === "POST",
+  );
   await analyze.click();
-  await expect(queue.getByRole("button", { name: /RTC-1043.*Cypress Video/ })).toHaveAttribute("aria-pressed", "true");
+  const saved = await accepted;
+  expect(saved.status()).toBe(201);
+  const { id } = await saved.json();
+  await expect(queue.getByRole("button", { name: new RegExp(id + ".*Cypress Video") }))
+    .toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("heading", { name: "Recording failures and pilot" })).toBeVisible();
   await expect(page.getByText("Live analysis", { exact: true })).toBeVisible();
   await expect(page.getByText("Check the recording failures and follow up on the pilot.")).toBeVisible();
@@ -196,6 +203,66 @@ test("customer and support show the same conversation", async ({ page, request }
   await page.getByRole("textbox", { name: "Add a message" }).fill(later);
   await page.getByRole("button", { name: "Send message" }).click();
   await expect(page.locator(".message p")).toHaveText([first, fallback, second, fallback, reply, later]);
+});
+
+test("customer reads across the subscription gap and receives a reply from a second API", async ({ page, request }) => {
+  test.skip(!process.env.RTC_PLAYWRIGHT_DATABASE_URL, "Requires a shared PostgreSQL database");
+  const created = await request.post("/api/customer-tickets", {
+    data: { customer: "Cypress Video", body: "Can you check our room setup?" },
+  });
+  expect(created.status()).toBe(201);
+  const { id, credential } = await created.json();
+  const ticketPath = "/api/customer-tickets/" + id + "/" + credential;
+  const sendFromSecondApi = (body: string) => request.post("http://127.0.0.1:8101/tickets/" + id + "/replies", {
+    headers: supportHeaders,
+    data: { body },
+  });
+
+  const now = new Date();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(new Date(now.getTime() + 1000));
+  const allowSubscription = Promise.withResolvers<void>();
+  await page.route("**" + ticketPath + "/events", async (route) => {
+    await allowSubscription.promise;
+    await route.continue();
+  });
+  const connecting = page.waitForRequest("**" + ticketPath + "/events", { timeout: 5000 });
+  await page.goto("/customer/" + id + "/" + credential);
+  await expect(page.getByLabel("Conversation").getByText("Can you check our room setup?")).toBeVisible();
+  await connecting;
+
+  // Confirm API A has relayed the gap write before the browser subscribes, so only ready can recover it.
+  const gapReply = "The reply sent before the subscription was ready.";
+  const witness = await fetch(new URL(ticketPath + "/events", page.url()), { signal: AbortSignal.timeout(10000) });
+  expect(witness.ok && witness.body).toBeTruthy();
+  const events = witness.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let received = "";
+  async function waitForEvent(name: string) {
+    while (!received.includes("event: " + name + "\n")) {
+      const { value, done } = await events.read();
+      if (done) throw new Error("Customer stream closed before " + name);
+      received += value;
+    }
+  }
+  try {
+    await waitForEvent("ready");
+    expect((await sendFromSecondApi(gapReply)).ok()).toBeTruthy();
+    await waitForEvent("updated");
+    await expect(page.getByText(gapReply)).toHaveCount(0);
+  } finally {
+    await events.cancel();
+    allowSubscription.resolve();
+  }
+  await expect(page.getByText(gapReply)).toBeVisible();
+
+  const reply = "The reply sent after the subscription was ready.";
+  const reread = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === ticketPath && response.request().method() === "GET" && response.ok(),
+  );
+  expect((await sendFromSecondApi(reply)).ok()).toBeTruthy();
+  await reread;
+  await expect(page.locator(".message.desk").last()).toContainText("Riley Cho");
+  await expect(page.locator(".message.desk p").last()).toHaveText(reply);
 });
 
 test("retries a TRTC question and resumes with official citations at the same address", async ({ page }) => {
