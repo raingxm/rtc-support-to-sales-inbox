@@ -103,6 +103,12 @@ _NATIVE = r"\b(?:android|ios|ohos|native|windows|macos|trtccloudlistener|app sdk
 _OTHER_PLATFORM = r"\b(?:flutter|react native|electron|mobile web|mini[ -]?program)\b|小程序"
 _NAMED_SDK = re.compile(r"\b([A-Z][\w.-]+) (?:Web |Video |RTC )?(?:SDK|Engine)\b")
 _EXPLICIT_VERSION = re.compile(r"\bv(\d+)|(?:\bsdk|\bversion|版本)\s+(\d+)(?:\.\w+)?", re.IGNORECASE)
+_RELEASE_NUMBER = r"(\d+)(?:\.(\d+)(?:\.(\d+|x))?)?\b"
+_PACKAGE_VERSION = r"\btrtc-sdk-v5[\"']?\s*(?::\s*)?[\"']?[~^]?\s*"
+_SDK_RELEASE = re.compile(
+    rf"(?:{_PACKAGE_VERSION}|\bv\s*|(?:\bsdk|\bversion|版本)\s+v?){_RELEASE_NUMBER}", re.IGNORECASE,
+)
+_VERSION_REPLY = re.compile(rf"\s*(?:{_PACKAGE_VERSION}|v)?{_RELEASE_NUMBER}[\"'。.!]?\s*", re.IGNORECASE)
 _V4 = r"\b(?:v4(?:\b|\d)|(?:(?:sdk|版本)\s*)4\.(?:x|\d+)|trtc-js-sdk\b|createclient|client\.join)\b"
 _V5 = r"\b(?:v5(?:\b|\d)|(?:(?:sdk|版本)\s*)5\.(?:x|\d+)|trtc-sdk-v5|enterroom|trtc\.create)\b"
 _JOIN = r"\b(?:enterroom|join|joining|enter|entering|roomid|userid|sdkappid)\b|进房|进入房间|加入房间"
@@ -132,6 +138,48 @@ def _other_product(text: str) -> bool:
         name not in {"TRTC", "Web", "App", "Android", "Native", "OHOS", "HarmonyOS", "The", "Our", "RTC"}
         for name in _NAMED_SDK.findall(text)
     )
+
+
+def web_sdk_version(messages: Sequence[str]) -> tuple[int, int, int] | None:
+    for message in reversed(messages):
+        version_reply = web_version_reply(message)
+        releases = {version_reply.groups()} if version_reply else set(_SDK_RELEASE.findall(message))
+        if releases:
+            if len(releases) != 1:
+                return None
+            (major, minor, patch), = releases
+            if not minor:
+                return None
+            return int(major), int(minor), int(patch) if patch.isdecimal() else 0
+    return None
+
+
+def web_version_reply(message: str) -> re.Match[str] | None:
+    match = _VERSION_REPLY.fullmatch(message.strip().strip("\"'"))
+    return match if match and match[2] else None
+
+
+def web_corpus_applies(messages: Sequence[str]) -> bool:
+    product_resolved = False
+    platform_resolved = False
+    version_resolved = False
+    for message in reversed(messages):
+        if not product_resolved:
+            if _other_product(message):
+                return False
+            product_resolved = _has(r"\btrtc\b|腾讯云实时音视频", message)
+        if not platform_resolved:
+            if _has(_OTHER_PLATFORM, message) or _has(
+                r"\b(?:android|ios|ohos|windows|macos|app sdk)\b|安卓|鸿蒙", message,
+            ):
+                return False
+            platform_resolved = _has(_WEB + r"|trtc\.enterroom|\bjs\b", message)
+        if not version_resolved:
+            versions = _versions(message)
+            if versions - {"5"} or _has(_V4, message):
+                return False
+            version_resolved = bool(versions) or _has(_V5, message)
+    return True
 
 
 def clarification(messages: Sequence[str]) -> str | None:

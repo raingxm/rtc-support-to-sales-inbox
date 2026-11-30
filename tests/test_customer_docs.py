@@ -5,7 +5,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 
+from api.document_search import SectionVersion
 from api.inbox import DocumentationPage, Inbox, Letter, SupportPerson, _Draft
+from api.model_analyzer import DocumentAnswer, DocumentEvidence
 from api.trtc_documents import ReadingPage, TrtcDocuments
 from api.trtc_topics import PASSAGES, candidates
 from tests.trtc_pilot_cases import CASES
@@ -241,6 +243,108 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.messages[0].body, CASES[6].question)
         self.assertIsNone(view.replies[0].citation)
         self.assertEqual(self.inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
+
+    async def test_web_search_uses_imported_pages_on_an_unmapped_question(self):
+        urls = ("https://trtc.io/document/35166", "https://trtc.io/document/59655")
+        auth_quote = "During development, use the console to generate a temporary UserSig."
+        production_quote = "In production, your application server generates the UserSig."
+        network_quote = "Listen for the NETWORK_QUALITY event to measure uplink and downlink quality."
+        self.pages[urls[0]] = ReadingPage(200, f"""<article>
+            <h2>How to generate UserSig for development and production</h2>
+            <p>{auth_quote}</p><p>{production_quote}</p></article>""")
+        self.pages[urls[1]] = ReadingPage(200, f"""<article>
+            <h2>Network quality</h2><p>{network_quote}</p></article>""")
+        bad_quote = False
+        model_calls = []
+
+        def answer(messages, passages):
+            model_calls.append(messages)
+            if "upload" in messages[-1]:
+                return DocumentAnswer(answer=None, evidence=[])
+            if "NETWORK_QUALITY" in messages[-1]:
+                quotes = (network_quote,)
+            else:
+                self.assertNotIn("fixture-secret", " ".join(messages))
+                quotes = (auth_quote, production_quote)
+            evidence = [DocumentEvidence(
+                excerpt=next(i for i, item in enumerate(passages) if quote in item.text),
+                quote=f"{quote} fabricated" if bad_quote else quote,
+            ) for quote in quotes]
+            return DocumentAnswer(answer=" ".join(quotes), evidence=evidence)
+
+        docs = TrtcDocuments(self.index, fetch=self.pages.__getitem__, now=self.now, sources=urls, answer=answer)
+        await asyncio.to_thread(docs.reimport)
+        inbox = Inbox(documents=docs, clock=self)
+        auth_question = "How do I generate a temporary UserSig and then generate one for production?\nSDKSecretKey=fixture-secret"
+        ticket, view = await self.ask(auth_question, inbox)
+        self.assertEqual(view.replies[-1].citation.quote, auth_quote)
+        self.assertEqual(view.replies[-1].additional_citations[0].quote, production_quote)
+        self.assertIsNone(inbox.get(ticket.id, self.person).pending)
+
+        _, view = await self.ask("What does NETWORK_QUALITY report about my network?", inbox)
+        self.assertEqual(view.replies[-1].citation.quote, network_quote)
+        call_count = len(model_calls)
+        _, view = await self.ask("How do I generate a UserSig in Agora Web SDK?", inbox)
+        self.assertIsNone(view.replies[-1].citation)
+        self.assertEqual(len(model_calls), call_count)
+        _, view = await self.ask("Did my UserSig log upload successfully?", inbox)
+        self.assertIsNone(view.replies[-1].citation)
+
+        bad_quote = True
+        ticket, view = await self.ask(auth_question, inbox)
+        self.assertIsNone(view.replies[-1].citation)
+        self.assertEqual(inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
+        bad_quote = False
+        self.pages[urls[0]] = ReadingPage(200, f"<article><p>{auth_quote}</p></article>")
+        _, view = await self.ask(auth_question, inbox)
+        self.assertIsNone(view.replies[-1].citation)
+        self.pages[urls[0]] = ReadingPage(503)
+        excerpts = await docs.open_turn(["NETWORK_QUALITY"])
+        self.assertTrue(docs.can_publish(excerpts, self.now()))
+        self.now_at += timedelta(hours=48)
+        self.assertFalse(docs.can_publish(excerpts, self.now()))
+
+    async def test_web_search_clarifies_missing_version_and_enforces_section_minimum(self):
+        url = "https://trtc.io/document/59665"
+        quote = "Set receiveWhenViewVisible to true when starting remote video."
+        self.pages[url] = ReadingPage(200, f"""<article>
+            <h2>Only subscribe while visible</h2><h3>Example</h3><p>{quote}</p></article>""")
+        model_calls = []
+
+        def answer(messages, passages):
+            model_calls.append(messages)
+            self.assertIn(quote, passages[0].text)
+            return DocumentAnswer(answer=quote, evidence=[DocumentEvidence(excerpt=0, quote=quote)])
+
+        docs = TrtcDocuments(
+            self.index, fetch=self.pages.__getitem__, now=self.now, sources=(url,), answer=answer,
+            section_versions=(SectionVersion(url, "Only subscribe while visible", (5, 4, 0)),),
+        )
+        await asyncio.to_thread(docs.reimport)
+        inbox = Inbox(documents=docs, clock=self)
+        question = "How do I use receiveWhenViewVisible in TRTC Web SDK?"
+        needs_version, view = await self.ask(question, inbox)
+        self.assertIn("full SDK version", view.replies[0].body)
+        _, view = await self.ask(f"{question} I am on SDK 5.3.x.", inbox)
+        self.assertIsNone(view.replies[0].citation)
+        self.assertEqual(model_calls, [])
+
+        _, view = await self.ask(f"{question} I am on SDK 5.4.0.", inbox)
+        self.assertEqual(view.replies[0].citation.quote, quote)
+        self.assertEqual(len(model_calls), 1)
+
+        follow_up = await inbox.append_customer_message(
+            needs_version.id, '"trtc-sdk-v5": "^5.4.0"', credential=needs_version.credential, acknowledge=True,
+        )
+        view = await self.settled(inbox, follow_up)
+        self.assertEqual(view.replies[-1].citation.quote, quote)
+
+        self.pages[url] = ReadingPage(200, f"<article><h2>Renamed heading</h2><p>{quote}</p></article>")
+        _, view = await self.ask(f"{question} I am on SDK 5.4.0.", inbox)
+        self.assertIsNone(view.replies[0].citation)
+        self.pages[url] = ReadingPage(503)
+        _, view = await self.ask(f"{question} I am on SDK 5.4.0.", inbox)
+        self.assertIsNone(view.replies[0].citation)
 
     async def test_late_cached_passage_must_still_be_fresh_at_publication(self):
         for expires in (False, True):

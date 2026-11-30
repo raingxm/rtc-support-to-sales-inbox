@@ -6,9 +6,10 @@ from tempfile import TemporaryDirectory
 
 from api.inbox import Clarification, DocumentationPage, Inbox, SAMPLES, SupportPerson, _Draft
 from api.main import create_app
+from api.model_analyzer import DocumentAnswer, DocumentEvidence
 from api.postgres import PostgresTicketStore
 from api.trtc_documents import TrtcDocuments
-from tests.trtc_reading_pages import reading_pages
+from tests.trtc_reading_pages import reading_page, reading_pages
 
 
 class FixedAnalyzer:
@@ -39,10 +40,32 @@ class ControlledDocuments(TrtcDocuments):
 
 _index = TemporaryDirectory()
 _database_url = getenv("RTC_PLAYWRIGHT_DATABASE_URL")
+_auth_url = "https://trtc.io/document/35166"
+_auth_quotes = (
+    "Generate a temporary UserSig in the TRTC console when testing locally.",
+    "Generate a UserSig on your application server for production.",
+)
+
+
+def answer_from_fixture(messages, excerpts):
+    if "temporary UserSig" not in messages[-1] or not excerpts:
+        return DocumentAnswer(answer=None, evidence=[])
+    return DocumentAnswer(
+        answer="Use the console in development and your application server in production.",
+        evidence=[DocumentEvidence(excerpt=0, quote=quote) for quote in _auth_quotes],
+    )
+
+
+_pages = reading_pages()
+_pages[_auth_url] = reading_page(*_auth_quotes)
+_documents = ControlledDocuments(
+    Path(_index.name) / "docs.sqlite3", fetch=_pages.__getitem__, sources=(_auth_url,), answer=answer_from_fixture,
+)
+_documents.reimport()
 app = create_app(
     Inbox.open(
         SAMPLES, analyzer=FixedAnalyzer(),
-        documents=ControlledDocuments(Path(_index.name) / "docs.sqlite3", fetch=reading_pages().__getitem__),
+        documents=_documents,
         store=PostgresTicketStore(_database_url) if _database_url else None,
         wait_limit=6,
     ),

@@ -76,6 +76,8 @@ Keep the panel, track, and control radii distinct so the visual hierarchy surviv
 
 The ticket queue uses native buttons with a pressed state. The handoff form uses a labeled native select and a confirm button. Pending and error messages stay beside the action. Successful assignments replace the form with a receipt and preserve the ticket detail.
 
+Both ticket entrances put the answer first, followed by the same citation component for each source excerpt. Each excerpt carries its own link to the official reading page.
+
 ## Do's and Don'ts
 
 - Use the customer's wording for opportunity evidence.

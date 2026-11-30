@@ -448,3 +448,26 @@ test("retries a TRTC question and resumes with official citations at the same ad
   await expect(page).toHaveURL(address);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });
+
+test("shares every retrieved citation between the customer and support entrances", async ({ page, browser }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/customer");
+  await page.getByLabel("Your name").fill("Web authentication check");
+  await page.getByLabel("Your message").fill("Where do I get a temporary UserSig and a production one in the Web SDK?");
+  await page.getByRole("button", { name: "Open ticket" }).click();
+  const citations = page.locator(".reply-citation");
+  await expect(citations).toHaveCount(2);
+  await expect(citations.first()).toContainText("TRTC console");
+  await expect(citations.last()).toContainText("application server");
+  await expect(citations.last().getByRole("link")).toHaveAttribute("href", "https://trtc.io/document/35166");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+  const support = await browser.newPage({ baseURL: new URL(page.url()).origin });
+  try {
+    await signIn(support);
+    await support.getByRole("button", { name: /Web authentication check/ }).click();
+    await expect(support.locator(".reply-citation")).toHaveCount(2);
+  } finally {
+    await support.close();
+  }
+});

@@ -1,0 +1,34 @@
+{
+ "pages": [
+  "https://cloud.tencent.com/document/product/647/17275",
+  "https://cloud.tencent.com/document/product/647/32398",
+  "https://cloud.tencent.com/document/product/647/45558",
+  "https://trtc.io/document/35166",
+  "https://trtc.io/zh/document/35166",
+  "https://trtc.io/document/35607",
+  "https://trtc.io/zh/document/35607",
+  "https://trtc.io/document/37340",
+  "https://trtc.io/document/59649",
+  "https://trtc.io/zh/document/59649",
+  "https://trtc.io/document/59651",
+  "https://trtc.io/zh/document/59651",
+  "https://trtc.io/document/59652",
+  "https://trtc.io/zh/document/59652",
+  "https://trtc.io/document/59655",
+  "https://trtc.io/zh/document/59655",
+  "https://trtc.io/document/59665",
+  "https://trtc.io/zh/document/59665",
+  "https://trtc.io/document/59666",
+  "https://trtc.io/zh/document/59666"
+ ],
+ "section_versions": [
+  {"url": "https://trtc.io/document/59665", "heading": "Enable \"receiveWhenViewVisible\"", "minimum": "5.4.0"},
+  {"url": "https://trtc.io/zh/document/59665", "heading": "开启\"receiveWhenViewVisible\"", "minimum": "5.4.0"},
+  {"url": "https://trtc.io/document/59665", "heading": "How does the SDK detect whether a view is visible?", "minimum": "5.4.0"},
+  {"url": "https://trtc.io/zh/document/59665", "heading": "SDK 如何检测 view 是否可见？", "minimum": "5.4.0"},
+  {"url": "https://trtc.io/document/59666", "heading": "Step 3: Actively resume playback (Optional)", "minimum": "5.9.0"},
+  {"url": "https://trtc.io/document/59666", "heading": "Important Notes", "minimum": "5.9.0"},
+  {"url": "https://trtc.io/zh/document/59666", "heading": "步骤 3：主动恢复播放（可选）", "minimum": "5.9.0"},
+  {"url": "https://trtc.io/zh/document/59666", "heading": "重要提示", "minimum": "5.9.0"}
+ ]
+}

@@ -16,4 +16,22 @@
 
 核对回答是否讲清三件事：原生 JS Demo 在本地根据测试密钥生成 `UserSig`，自己接 SDK 时可以从控制台获取调试用的 `UserSig`，正式环境由应用服务端签发 `UserSig`，SDK 密钥留在服务端。 [原生 JS Demo 的进房逻辑](https://github.com/Tencent-RTC/TRTC_Web/blob/695aaca/quick-demo-js/js/index.js) · [腾讯云用户鉴权](https://cloud.tencent.com/document/product/647/17275)
 
-对照环境使用腾讯云中国站的 `@tencentcloud/sdk-mcp@1.9.14`，在 Codex 中注册为 `tencentcloud-sdk-mcp`，免凭据模式即可查文档。用首题验证过 MCP 文档检索，完整回答的对比待 #25 客户入口可运行后记录。 [腾讯云 MCP 文档](https://cloud.tencent.com/document/product/647/129285)
+对照环境使用腾讯云中国站的 `@tencentcloud/sdk-mcp@1.9.14`，在 Codex 中注册为 `tencentcloud-sdk-mcp`，免凭据模式即可查文档。用首题验证过 MCP 文档检索，下方记录客户入口可运行后的对照结果。 [腾讯云 MCP 文档](https://cloud.tencent.com/document/product/647/129285)
+
+## 本地对照结果（2026-11-30）
+
+客户入口使用 `main` 的 `aef5d6c`，通过 Chrome 在本地已启动的应用创建工单 `RTC-1044`。官方对照在本次 Codex 对话里开启一条新的腾讯云 TRTC MCP 查询，两轮使用同一条查询。当前连接器没有返回可核对的包版本。两边均提交首题原话，再追加同一句：
+
+> 我用的是 TRTC Web SDK 5.21.2，参考的是官方原生 JS Demo。这个版本下，我自己接入时本地调试怎么拿 UserSig，正式环境又该怎么拿？
+
+客户入口两轮均显示「这次答不了。」，没有引用。用现有题集中的进房参数题另开一张工单，同一服务给出了中文答复和可点击的 [官方 Web SDK 指南](https://trtc.io/zh/document/48424)。用当前代码检查，首问、同工单追问以及单独提交追问都没有文档候选，进房参数题则匹配 `web-entry`。
+
+根据两轮 MCP 返回的文档整理的对照答复：
+
+> 官方原生 JS Demo 在浏览器本地用 SDKAppID、UserID 和 SDKSecretKey 调用 genTestUserSig，再将得到的 userSig 传给 enterRoom()。自己接入 Web SDK 5.21.2 时，本地调试可以使用腾讯云实时音视频控制台的 UserSig 生成工具，用与你进房相同的 SDKAppID 和 UserID 获取临时签名。正式上线由你的应用服务端签发 UserSig，密钥留在服务端，浏览器向服务端请求签名并将它传给 enterRoom()。
+>
+> 参考 [UserSig 生成工具](https://console.cloud.tencent.com/trtc/usersigtool) · [腾讯云用户鉴权](https://cloud.tencent.com/document/product/647/17275) · [Web SDK 通话教程](https://web.sdk.qcloud.com/trtc/webrtc/doc/zh-cn/tutorial-11-basic-video-call.md)
+
+另核对 [原生 JS Demo 源码](https://github.com/Tencent-RTC/TRTC_Web/blob/695aaca/quick-demo-js/js/index.js#L1283-L1294) 和 [腾讯云用户鉴权](https://cloud.tencent.com/document/product/647/17275)，分别可以核对 Demo 从测试密钥生成签名、控制台获取调试签名和正式环境服务端签发。
+
+建议把 Web SDK 的 UserSig 获取与签发加入首批覆盖。验收保留原话和带版本的追问，检查三个要点及各自引用，并继续用现有进房参数题覆盖拿到签名后的步骤。

@@ -82,7 +82,9 @@ def _configured_inbox(database_url: str | None = None) -> Inbox:
     if database_url is None:
         database_url = os.getenv("DATABASE_URL", "").strip()
     store = PostgresTicketStore(database_url) if database_url else None
-    return Inbox.open(SAMPLES, analyzer=configured_analyzer(), store=store, documents=configured_documents())
+    analyzer = configured_analyzer()
+    documents = configured_documents(analyzer.answer_from_documents if analyzer else None)
+    return Inbox.open(SAMPLES, analyzer=analyzer, store=store, documents=documents)
 
 
 def _request_inbox(request: Request) -> Inbox:

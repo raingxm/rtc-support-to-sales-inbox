@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { type FormEvent, type ReactNode, type Ref, useEffect, useRef, useState } from "react";
 import { DeskFrame } from "./frame";
-import { ReplyCitation } from "./reply-citation";
+import { ReplyCitations } from "./reply-citation";
 import {
   createHandoff, fetchTicket, handBack as requestHandBack, LetterSubmissionError, listTickets, owners, readWithTimeout,
   ReplyContextChanged, sendReply, signIn, submitLetter,
@@ -419,7 +419,7 @@ function TicketDetail({ ticket, onUpdated, headingRef }: {
             <div className="message" key={"reply-" + index}>
               <h3 className="eyebrow">{reply.author ?? "Relay Desk"}</h3>
               <p>{reply.body}</p>
-              <ReplyCitation citation={reply.citation} />
+              <ReplyCitations citation={reply.citation} additional_citations={reply.additional_citations} />
             </div>
           ))}
         </div>

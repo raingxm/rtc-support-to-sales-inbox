@@ -144,6 +144,7 @@ class Reply(BaseModel):
     author: str | None = None
     sent_at: datetime | None = None
     citation: Citation | None = None
+    additional_citations: tuple[Citation, ...] = ()
 
     @model_validator(mode="after")
     def check_body(self) -> "Reply":
@@ -159,6 +160,7 @@ class DocumentationPage(BaseModel):
     url: str = Field(min_length=1)
     quote: str = Field(min_length=1)
     explanation: str | None = None
+    additional_citations: tuple[Citation, ...] = ()
 
     @model_validator(mode="after")
     def check_content(self) -> "DocumentationPage":
@@ -324,10 +326,10 @@ class Ticket(TicketContent):
                 self.reply_revision == started.reply_revision + 1
             ):
                 # The first support reply was the only change since analysis began.
-                citation = reply.citation
-                update["reply_draft"] = (
-                    reply.body if citation is None else f"{reply.body}\n\n{citation.quote}\n{citation.url}"
-                )
+                citations = (reply.citation, *reply.additional_citations) if reply.citation else ()
+                update["reply_draft"] = "\n\n".join((reply.body, *(
+                    f"{citation.quote}\n{citation.url}" for citation in citations
+                )))
         return self.model_copy(update=update) if update else self
 
 
@@ -394,7 +396,10 @@ def _signed_in(person: SupportPerson | None) -> SupportPerson:
 
 def _quoted_reply(page: DocumentationPage) -> Reply:
     if page.explanation is not None:
-        return Reply(body=page.explanation, citation=Citation(quote=page.quote, url=page.url))
+        return Reply(
+            body=page.explanation, citation=Citation(quote=page.quote, url=page.url),
+            additional_citations=page.additional_citations,
+        )
     return Reply(body=f"{page.quote}\n{page.url}")
 
 

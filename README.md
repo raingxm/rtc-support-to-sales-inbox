@@ -44,13 +44,27 @@ The pilot covers selected Web SDK v5 room entry steps, native authentication and
 
 The API creates its local index on demand at `.rtc-docs/passages.sqlite3`. Set `RTC_TRTC_DOC_INDEX` to use a different location. Keep that file across restarts if the API should retain previously verified passages. When the official page is temporarily unavailable, the API can use a passage verified less than 48 hours ago. An observed 404, 410, or removal invalidates the cached passage.
 
+### Enable Web SDK document search
+
+Set `RTC_TRTC_RAG=1` and configure the Responses API key and model in `.env`. Import the Web corpus, then restart FastAPI.
+
+```powershell
+.venv/Scripts/python.exe -m api.trtc_documents --web-corpus
+```
+
+The customer entrance can then search official Web SDK sections when the built-in document replies have no usable result. Search uses SQLite FTS5 with BM25, exact API and error-code terms, Chinese bigrams, and additional sections from the highest-ranked page. The model receives recent messages after credential redaction and a bounded excerpt list. It can decline to answer. The server checks that each quote occurs verbatim in a retrieved excerpt and rechecks every cited page before publication. If verification fails, the ticket goes to support.
+
+To expand coverage, add an official reading URL to `api/trtc_web_sources.json` and reimport. If a guide limits a section to a minimum SDK version, record the reading URL, heading and minimum version in the same manifest. The limit applies to child headings and is checked before ranking and again before publication. If the top result requires a newer version and the customer has not given an exact version, ask for it. If a scoped heading disappears, refresh reports the page and removes its searchable passages until the mapping is updated.
+
+An FAQ can support a reply when it explains the applicable behavior or steps. If it only points to a guide, the guide supplies the evidence. If official sources conflict and the applicable version cannot resolve the conflict, the ticket goes to support. A retrieved passage or an exact quote alone cannot establish that every claim in a generated answer is correct.
+
 Refresh the curated index manually from the official reading pages. Repeat imports replace the passages for each page. A temporarily unavailable page retains its existing cache and the command reports the failed refresh.
 
 ```powershell
 .venv/Scripts/python.exe -m api.trtc_documents
 ```
 
-For the optional retrieval comparison, install `model2vec==0.11.0` in the development environment and run `python -m tests.evaluate_trtc_retrieval --index .rtc-docs/passages.sqlite3` against an imported index. The comparison uses a pinned multilingual model and the same six pilot questions and four cross-language rewrites for both rankings. The first run downloads the model. Run `test_customer_docs.py` to check final answers, citations, and support fallback independently of ranking.
+Run `python -m tests.evaluate_document_search --index .rtc-docs/passages.sqlite3` after importing the Web corpus. The baseline checks the five existing questions and six new questions adapted from official Web FAQs and guides. FAQ cases report the exact evidence rank in the first 12 results, and distinguish missing documents, missing text, version exclusions and ranking misses. The offscreen-video case also checks that 5.4.0 instructions cannot reach a 5.3.x query. Add `--live-answers` with a configured key to print actual answers, citations, abstentions, and timing for review. Run `test_customer_docs.py` for output validation and support fallback.
 
 ## Walk through the three tickets
 

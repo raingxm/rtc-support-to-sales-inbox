@@ -26,14 +26,17 @@ const triageSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.enum(["support", "clarify"]), ...assessmentFields }),
 ]);
 
+const citationSchema = z.object({
+  quote: z.string().min(1),
+  url: z.url({ protocol: /^https$/ }),
+});
+
 const replySchema = z.object({
   body: z.string(),
   author: z.string().nullable(),
   sent_at: z.string().nullable().optional(),
-  citation: z.object({
-    quote: z.string().min(1),
-    url: z.url({ protocol: /^https$/ }),
-  }).nullish(),
+  citation: citationSchema.nullish(),
+  additional_citations: z.array(citationSchema).optional(),
 });
 export type Reply = z.infer<typeof replySchema>;
 

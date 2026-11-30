@@ -4,7 +4,7 @@ import { ArrowRight, AudioLines } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { DeskFrame } from "../frame";
-import { ReplyCitation } from "../reply-citation";
+import { ReplyCitations } from "../reply-citation";
 import {
   appendCustomerMessage, fetchCustomerTicket, LetterSubmissionError, openCustomerTicket, readWithTimeout,
   subscribeToCustomerTicket,
@@ -131,6 +131,7 @@ type ThreadTurn = {
   at: number | null;
   index: number;
   citation?: Reply["citation"];
+  additional_citations?: Reply["additional_citations"];
 };
 
 function threadTurns(ticket: CustomerRecord): ThreadTurn[] {
@@ -151,6 +152,7 @@ function threadTurns(ticket: CustomerRecord): ThreadTurn[] {
       at: sentAt(reply.sent_at),
       index,
       citation: reply.citation,
+      additional_citations: reply.additional_citations,
     })),
   ];
   return turns.sort((left, right) => {
@@ -319,7 +321,7 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
               <div className="message desk" key={turn.key}>
                 <span className="customer-author">{turn.author ?? "Relay Desk"}</span>
                 <p>{turn.body}</p>
-                <ReplyCitation citation={turn.citation} />
+                <ReplyCitations citation={turn.citation} additional_citations={turn.additional_citations} />
               </div>
             )
           ))}
