@@ -1,8 +1,12 @@
+## Command environment
+
+On Windows, prefer running repository commands in WSL Ubuntu. From PowerShell, use `wsl.exe -d Ubuntu -- bash -lc '<command>'` to load Ubuntu's login-shell PATH.
+
 ## Agent skills
 
 ### Issue tracker
 
-Issues and specs live as GitHub issues on raingxm/rtc-support-to-sales-inbox. See `docs/agents/issue-tracker.md`.
+Issues and specs live as GitHub issues on raingxm/rtc-support-to-sales-inbox. On Windows, prefer Ubuntu's `gh` for reading issues, for example `wsl.exe -d Ubuntu -- bash -lc 'gh issue view 123 --comments'`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
