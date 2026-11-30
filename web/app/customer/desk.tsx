@@ -4,9 +4,10 @@ import { ArrowRight, AudioLines } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { DeskFrame } from "../frame";
+import { ReplyCitation } from "../reply-citation";
 import {
-  appendCustomerMessage, fetchCustomerTicket, LetterSubmissionError, openCustomerTicket,
-  type CustomerTicket as CustomerRecord,
+  appendCustomerMessage, fetchCustomerTicket, LetterSubmissionError, openCustomerTicket, readWithTimeout,
+  type CustomerTicket as CustomerRecord, type Reply,
 } from "../../lib/tickets";
 
 type Submission =
@@ -46,7 +47,7 @@ export function OpenTicket() {
     } catch (error) {
       setSubmission({
         status: "error",
-        message: failure(error, "Could not open the ticket. Check this page before trying again."),
+        message: failure(error, "Could not confirm that your ticket opened. Try again."),
       });
     }
   }
@@ -57,7 +58,12 @@ export function OpenTicket() {
         <div className="page-intro">
           <p className="eyebrow">Customer</p>
           <h1>Open a ticket</h1>
-          <p>Leave your name and your question. You can add another message on the same ticket. No account is needed.</p>
+          <p>Ask about joining a TRTC room, native SDK errors, App SDK releases, or cloud recording.</p>
+          <ul className="customer-examples">
+            <li>Which parameters do I pass when joining a room with Web SDK v5?</li>
+            <li>What does error -3301 mean in the Android SDK?</li>
+            <li>Can cloud recording save each participant separately?</li>
+          </ul>
         </div>
         <section className="customer-panel">
           <form className="customer-form" onSubmit={openTicket} noValidate aria-busy={pending}>
@@ -71,7 +77,8 @@ export function OpenTicket() {
             {nameInvalid && <p className="error-note" id="customer-name-error">Enter your name.</p>}
             <label htmlFor="customer-message">Your message</label>
             <textarea
-              id="customer-message" ref={messageField} value={body} rows={5} required disabled={pending}
+              id="customer-message" className="resize-none" ref={messageField} value={body} rows={5}
+              required disabled={pending}
               aria-invalid={messageInvalid} aria-describedby={messageInvalid ? "customer-message-error" : undefined}
               onChange={(event) => setBody(event.target.value)}
             />
@@ -98,6 +105,7 @@ const refreshDelayMs = 2000;
 
 function sameConversation(current: CustomerRecord, next: CustomerRecord) {
   return current.title === next.title
+    && current.awaiting_reply === next.awaiting_reply
     && current.messages.length === next.messages.length
     && current.replies.length === next.replies.length
     && current.messages.every((message, index) => message.body === next.messages[index]?.body)
@@ -122,6 +130,7 @@ type ThreadTurn = {
   author: string | null;
   at: number | null;
   index: number;
+  citation?: Reply["citation"];
 };
 
 function threadTurns(ticket: CustomerRecord): ThreadTurn[] {
@@ -141,6 +150,7 @@ function threadTurns(ticket: CustomerRecord): ThreadTurn[] {
       author: reply.author,
       at: sentAt(reply.sent_at),
       index,
+      citation: reply.citation,
     })),
   ];
   return turns.sort((left, right) => {
@@ -164,9 +174,10 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
 
   useEffect(() => {
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
-    fetchCustomerTicket(ticketId, credential, signal).then(
-      (ticket) => setView(ticket ? { status: "ready", ticket } : { status: "missing" }),
+    void readWithTimeout(controller.signal, (signal) => fetchCustomerTicket(ticketId, credential, signal)).then(
+      (ticket) => {
+        if (!controller.signal.aborted) setView(ticket ? { status: "ready", ticket } : { status: "missing" });
+      },
       () => {
         if (!controller.signal.aborted) setView({ status: "error" });
       },
@@ -176,14 +187,16 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
 
   useEffect(() => {
     if (view.status !== "ready") return;
-    let stopped = false;
+    const controller = new AbortController();
+    let refreshing = false;
     let timer = 0;
 
     async function refresh() {
-      if (stopped || document.visibilityState === "hidden") return;
+      if (controller.signal.aborted || refreshing || document.visibilityState === "hidden") return;
+      refreshing = true;
       try {
-        const ticket = await fetchCustomerTicket(ticketId, credential, AbortSignal.timeout(8000));
-        if (stopped || !ticket) return;
+        const ticket = await readWithTimeout(controller.signal, (signal) => fetchCustomerTicket(ticketId, credential, signal));
+        if (controller.signal.aborted || !ticket) return;
         setView((current) => {
           if (current.status !== "ready" || olderThan(current.ticket, ticket) || sameConversation(current.ticket, ticket)) {
             return current;
@@ -192,13 +205,16 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
         });
       } catch {
         // A missed refresh leaves the conversation already on screen.
+      } finally {
+        refreshing = false;
       }
     }
 
     function schedule() {
+      window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         void refresh().finally(() => {
-          if (!stopped) schedule();
+          if (!controller.signal.aborted) schedule();
         });
       }, refreshDelayMs);
     }
@@ -207,14 +223,14 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
       if (document.visibilityState !== "visible") return;
       window.clearTimeout(timer);
       void refresh().finally(() => {
-        if (!stopped) schedule();
+        if (!controller.signal.aborted) schedule();
       });
     }
 
     schedule();
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      stopped = true;
+      controller.abort();
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
@@ -239,7 +255,9 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
       const ticket = await appendCustomerMessage(view.ticket.id, view.ticket.credential, body);
       setBody("");
       setSubmission({ status: "idle" });
-      setView({ status: "ready", ticket });
+      setView((current) => current.status === "ready" && olderThan(current.ticket, ticket)
+        ? current
+        : { status: "ready", ticket });
     } catch (error) {
       setSubmission({
         status: "error",
@@ -249,6 +267,8 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
   }
 
   const ticket = view.status === "ready" ? view.ticket : undefined;
+  const turns = ticket ? threadTurns(ticket) : [];
+  const lastTurn = turns.at(-1);
 
   return (
     <main className="customer-shell">
@@ -267,7 +287,7 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
               <span className="separator" />
               <span>{ticket.customer}</span>
               <span className="separator" />
-              <span>Your name is only shown on this ticket.</span>
+              <span>Save this address to return to your ticket.</span>
             </p>
           )}
         </div>
@@ -287,7 +307,7 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
               }}>Retry loading ticket</button>
             </div>
           )}
-          {ticket && threadTurns(ticket).map((turn) => (
+          {turns.map((turn) => (
             turn.role === "customer" ? (
               <div className="message customer" key={turn.key}>
                 <p>{turn.body}</p>
@@ -296,9 +316,15 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
               <div className="message desk" key={turn.key}>
                 <span className="customer-author">{turn.author ?? "Relay Desk"}</span>
                 <p>{turn.body}</p>
+                <ReplyCitation citation={turn.citation} />
               </div>
             )
           ))}
+          <div className="customer-status" role="status">
+            {pending ? "Sending…" : ticket?.awaiting_reply
+              ? "Message received. Checking official TRTC documentation…"
+              : lastTurn?.role === "customer" ? "Message received. You can add more details here." : null}
+          </div>
         </div>
       </div>
 

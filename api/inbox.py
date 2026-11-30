@@ -1,10 +1,10 @@
 import asyncio
 import re
 import secrets
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from threading import Lock
-from typing import Annotated, Literal, NamedTuple, Protocol, Sequence
+from typing import Annotated, Literal, NamedTuple, Protocol, Sequence, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -131,11 +131,18 @@ class CustomerMessage(BaseModel):
         return self
 
 
+class Citation(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    quote: str
+    url: str
+
+
 class Reply(BaseModel):
     model_config = ConfigDict(frozen=True)
     body: str
     author: str | None = None
     sent_at: datetime | None = None
+    citation: Citation | None = None
 
     @model_validator(mode="after")
     def check_body(self) -> "Reply":
@@ -150,6 +157,7 @@ class DocumentationPage(BaseModel):
     model_config = ConfigDict(frozen=True)
     url: str = Field(min_length=1)
     quote: str = Field(min_length=1)
+    explanation: str | None = None
 
     @model_validator(mode="after")
     def check_content(self) -> "DocumentationPage":
@@ -178,6 +186,7 @@ class CustomerView(BaseModel):
     title: str
     messages: tuple[CustomerMessage, ...]
     replies: tuple[Reply, ...] = ()
+    awaiting_reply: bool = False
 
 
 class TicketContent(BaseModel):
@@ -189,6 +198,7 @@ class TicketContent(BaseModel):
     credential: str = ""
     replies: tuple[Reply, ...] = ()
     pending_reason: PendingReason | None = None
+    awaiting_reply: bool = False
     reply_draft: str | None = None
     reply_revision: int = 0
     taken_over: bool = False
@@ -247,9 +257,10 @@ class Ticket(TicketContent):
             "reply_revision": self.reply_revision + 1,
         })
 
-    def with_customer_message(self, message: CustomerMessage) -> "Ticket":
+    def with_customer_message(self, message: CustomerMessage, *, awaiting_reply: bool = False) -> "Ticket":
         return self.model_copy(update={
             "messages": (*self.messages, message),
+            "awaiting_reply": awaiting_reply and not self.taken_over,
             "reply_draft": None,
             "reply_revision": self.reply_revision + 1,
         })
@@ -272,6 +283,7 @@ class Ticket(TicketContent):
             "replies": (*self.replies, reply),
             "pending_reason": None,
             "taken_over": True,
+            "awaiting_reply": False,
             "reply_draft": None,
             "reply_revision": self.reply_revision + 1,
         })
@@ -279,30 +291,34 @@ class Ticket(TicketContent):
     def with_analysis(
         self,
         started: "Ticket",
-        triage: Triage,
+        triage: Triage | None,
         title: str,
-        reply: Reply | None,
-        pending_reason: PendingReason | None,
+        publication: Callable[[], tuple[Reply | None, PendingReason | None]] | None,
         *,
         late: bool,
     ) -> "Ticket":
         if self.messages != started.messages:
             return self
         update: dict[str, object] = {}
-        if self.handoff is None:
+        if triage is not None and self.handoff is None:
             update.update(triage=triage, title=title)
-        if not started.taken_over:
+        if publication is not None and not started.taken_over:
+            reply, pending_reason = publication()
             if not self.taken_over and self.reply_revision == started.reply_revision:
+                update["awaiting_reply"] = False
                 if reply is not None:
                     update.update(replies=(*self.replies, reply), reply_revision=self.reply_revision + 1)
                     update["pending_reason"] = pending_reason
-                elif not late and self.handoff is None:
-                    update["pending_reason"] = None
+                elif pending_reason is not None or (not late and self.handoff is None):
+                    update["pending_reason"] = pending_reason
             elif late and reply is not None and self.taken_over and (
                 self.reply_revision == started.reply_revision + 1
             ):
                 # The first support reply was the only change since analysis began.
-                update["reply_draft"] = reply.body
+                citation = reply.citation
+                update["reply_draft"] = (
+                    reply.body if citation is None else f"{reply.body}\n\n{citation.quote}\n{citation.url}"
+                )
         return self.model_copy(update=update) if update else self
 
 
@@ -333,10 +349,22 @@ class _Documents(Protocol):
     async def open(self, body: str) -> DocumentationPage | None: ...
 
 
+class Clarification(NamedTuple):
+    body: str
+
+
+@runtime_checkable
+class TurnDocuments(Protocol):
+    async def open_turn(self, messages: Sequence[str]) -> DocumentationPage | Clarification | None: ...
+
+    def can_publish(self, page: DocumentationPage, now: datetime) -> bool: ...
+
+
 class _Settled(NamedTuple):
-    draft: _Draft
-    triage: Triage
-    page: DocumentationPage | None
+    title: str
+    triage: Triage | None
+    page: DocumentationPage | Clarification | None
+    checked_documents: bool
 
 
 class _Clock(Protocol):
@@ -356,6 +384,8 @@ def _signed_in(person: SupportPerson | None) -> SupportPerson:
 
 
 def _quoted_reply(page: DocumentationPage) -> Reply:
+    if page.explanation is not None:
+        return Reply(body=page.explanation, citation=Citation(quote=page.quote, url=page.url))
     return Reply(body=f"{page.quote}\n{page.url}")
 
 
@@ -374,7 +404,7 @@ def _provisional_title(body: str) -> str:
 def _same_credential(stored: str, offered: str) -> bool:
     if not stored or not offered:
         return False
-    return secrets.compare_digest(stored, offered)
+    return secrets.compare_digest(stored.encode(), offered.encode())
 
 
 _CREDENTIAL = re.compile(
@@ -391,11 +421,12 @@ _CREDENTIAL = re.compile(
 )
 
 
+def _redacted_messages(messages: Sequence[CustomerMessage]) -> list[str]:
+    return [_CREDENTIAL.sub("", message.body) for message in messages]
+
+
 def _transcript(messages: Sequence[CustomerMessage]) -> str:
-    bodies = [_CREDENTIAL.sub("", message.body) for message in messages]
-    if len(bodies) == 1:
-        return bodies[0]
-    return "\n\n".join(bodies)
+    return "\n\n".join(_redacted_messages(messages))
 
 
 def _locate(messages: Sequence[CustomerMessage], quote: str) -> Span:
@@ -442,7 +473,9 @@ class TicketStore(Protocol):
     def list_tickets(self) -> list[Ticket]: ...
     def get(self, ticket_id: str) -> Ticket | None: ...
     def append(self, content: TicketContent) -> Ticket: ...
-    def append_message(self, ticket_id: str, message: CustomerMessage) -> tuple[Ticket, str | None]: ...
+    def append_message(
+        self, ticket_id: str, message: CustomerMessage, *, awaiting_reply: bool = False,
+    ) -> tuple[Ticket, str | None]: ...
     def drop_last_message(self, saved: Ticket, prior_draft: str | None) -> Ticket: ...
     def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str) -> Ticket: ...
     def withdraw_handoff(self, ticket_id: str, withdrawn_by: str) -> Ticket: ...
@@ -452,10 +485,9 @@ class TicketStore(Protocol):
     def land_analysis(
         self,
         started: Ticket,
-        triage: Triage,
+        triage: Triage | None,
         title: str,
-        reply: Reply | None,
-        pending_reason: PendingReason | None,
+        publication: Callable[[], tuple[Reply | None, PendingReason | None]] | None,
         *,
         late: bool,
     ) -> Ticket: ...
@@ -487,12 +519,14 @@ class _MemoryTicketStore:
             self._tickets[ticket.id] = ticket
             return ticket
 
-    def append_message(self, ticket_id: str, message: CustomerMessage) -> tuple[Ticket, str | None]:
+    def append_message(
+        self, ticket_id: str, message: CustomerMessage, *, awaiting_reply: bool = False,
+    ) -> tuple[Ticket, str | None]:
         with self._lock:
             latest = self._tickets.get(ticket_id)
             if latest is None:
                 raise TicketNotFound(ticket_id)
-            updated = latest.with_customer_message(message)
+            updated = latest.with_customer_message(message, awaiting_reply=awaiting_reply)
             self._tickets[ticket_id] = updated
             return updated, latest.reply_draft
 
@@ -533,17 +567,16 @@ class _MemoryTicketStore:
             if latest is None:
                 raise TicketNotFound(started.id)
             if latest.reply_revision == started.reply_revision:
-                latest = latest.model_copy(update={"pending_reason": STOPPED_WAITING})
+                latest = latest.model_copy(update={"pending_reason": STOPPED_WAITING, "awaiting_reply": False})
                 self._tickets[latest.id] = latest
             return latest
 
     def land_analysis(
         self,
         started: Ticket,
-        triage: Triage,
+        triage: Triage | None,
         title: str,
-        reply: Reply | None,
-        pending_reason: PendingReason | None,
+        publication: Callable[[], tuple[Reply | None, PendingReason | None]] | None,
         *,
         late: bool,
     ) -> Ticket:
@@ -551,7 +584,7 @@ class _MemoryTicketStore:
             latest = self._tickets.get(started.id)
             if latest is None:
                 raise TicketNotFound(started.id)
-            updated = latest.with_analysis(started, triage, title, reply, pending_reason, late=late)
+            updated = latest.with_analysis(started, triage, title, publication, late=late)
             self._tickets[updated.id] = updated
             return updated
 
@@ -580,7 +613,7 @@ class Inbox:
         analyzer: _Analyzer | None = None,
         *,
         store: TicketStore | None = None,
-        documents: _Documents | None = None,
+        documents: _Documents | TurnDocuments | None = None,
         clock: _Clock | None = None,
         wait_limit: float = 30,
         support_names: Collection[str] = (),
@@ -602,15 +635,18 @@ class Inbox:
         return reply.model_copy(update={"sent_at": self._now()})
 
     def _present(self, ticket: Ticket) -> Ticket:
-        if ticket.pending_reason is None:
-            return ticket
         spoken_at = next(
             (message.spoken_at for message in reversed(ticket.messages) if message.spoken_at is not None),
             None,
         )
-        elapsed = 0 if spoken_at is None else int((self._now() - spoken_at).total_seconds())
+        elapsed = 0 if spoken_at is None else (self._now() - spoken_at).total_seconds()
+        waiting = ticket.awaiting_reply and elapsed < self._wait_limit
+        reason = STOPPED_WAITING if ticket.awaiting_reply and not waiting else ticket.pending_reason
+        if reason is None:
+            return ticket
         return ticket.model_copy(update={
-            "pending": Pending(reason=ticket.pending_reason, waiting_seconds=max(0, elapsed)),
+            "awaiting_reply": waiting,
+            "pending": Pending(reason=reason, waiting_seconds=max(0, int(elapsed))),
         })
 
     async def _draft(self, messages: Sequence[CustomerMessage]) -> _Draft:
@@ -629,34 +665,66 @@ class Inbox:
 
         task.add_done_callback(done)
 
-    async def _attempt(self, messages: Sequence[CustomerMessage]) -> _Settled:
+    async def _documentation(
+        self, messages: Sequence[CustomerMessage],
+    ) -> DocumentationPage | Clarification | None:
+        documents = self._documents
+        if isinstance(documents, TurnDocuments):
+            return await documents.open_turn(_redacted_messages(messages))
+        if documents is not None:
+            return await documents.open(_transcript(messages))
+        return None
+
+    async def _land_customer_triage(self, started: Ticket) -> None:
+        try:
+            draft = await self._draft(started.messages)
+            triage = _check(started.messages, draft)
+        except (AnalysisUnavailable, AnalysisFailed, QuoteRejected):
+            return
+        await asyncio.to_thread(
+            self._store.land_analysis, started, triage, draft.title, None, late=False,
+        )
+
+    async def _attempt(self, started: Ticket, *, customer: bool, check_documents: bool) -> _Settled:
+        messages = started.messages
+        if customer:
+            return _Settled(started.title, None, await self._documentation(messages), True)
         draft = await self._draft(messages)
         triage = _check(messages, draft)
-        page = None
-        if self._documents is not None:
-            page = await self._documents.open(_transcript(messages))
-        return _Settled(draft, triage, page)
+        checked_documents = check_documents and self._documents is not None
+        page = await self._documentation(messages) if checked_documents else None
+        return _Settled(draft.title, triage, page, checked_documents)
 
     async def _stop(self, started: Ticket) -> Ticket:
         return self._present(await asyncio.to_thread(self._store.mark_stopped_waiting, started))
 
+    def _remaining_wait(self, ticket: Ticket) -> float:
+        spoken_at = ticket.messages[-1].spoken_at
+        elapsed = 0 if spoken_at is None else (self._now() - spoken_at).total_seconds()
+        return max(0, self._wait_limit - elapsed)
+
     async def _land_analysis(self, started: Ticket, settled: _Settled, *, late: bool) -> Ticket:
-        reply = None
-        pending_reason = None
-        if settled.page is not None:
-            reply = _quoted_reply(settled.page)
-        elif not late and self._documents is not None:
-            reply = Reply(body=_cannot_answer(started.messages))
-            pending_reason = DOCUMENTATION_UNOPENED
-        if reply is not None:
-            reply = self._timed_reply(reply)
+        def publication() -> tuple[Reply | None, PendingReason | None]:
+            page = settled.page
+            documents = self._documents
+            if isinstance(page, DocumentationPage) and (
+                not isinstance(documents, TurnDocuments) or documents.can_publish(page, self._now())
+            ):
+                return self._timed_reply(_quoted_reply(page)), None
+            if not late and started.awaiting_reply and self._remaining_wait(started) == 0:
+                return None, STOPPED_WAITING
+            if isinstance(page, Clarification):
+                return (self._timed_reply(Reply(body=page.body)), started.pending_reason) if not late else (None, None)
+            if not late and settled.checked_documents:
+                return self._timed_reply(Reply(body=_cannot_answer(started.messages))), DOCUMENTATION_UNOPENED
+            return None, None
+
         return self._present(await asyncio.to_thread(
             self._store.land_analysis,
             started,
             settled.triage,
-            settled.draft.title,
-            reply,
-            pending_reason,
+            settled.title,
+            publication,
             late=late,
         ))
 
@@ -667,10 +735,13 @@ class Inbox:
             return
         await self._land_analysis(started, settled, late=True)
 
-    async def _resolve(self, started: Ticket) -> Ticket:
-        attempt = asyncio.create_task(self._attempt(started.messages))
+    async def _resolve(
+        self, started: Ticket, *, customer: bool = False, check_documents: bool = True,
+    ) -> Ticket:
+        attempt = asyncio.create_task(self._attempt(started, customer=customer, check_documents=check_documents))
+        wait = self._remaining_wait(started) if customer else self._wait_limit
         try:
-            settled = await asyncio.wait_for(asyncio.shield(attempt), self._wait_limit)
+            settled = await asyncio.wait_for(asyncio.shield(attempt), wait)
         except AnalysisFailed:
             attempt.exception()
             return await self._stop(started)
@@ -695,7 +766,7 @@ class Inbox:
         analyzer: _Analyzer | None = None,
         *,
         store: TicketStore | None = None,
-        documents: _Documents | None = None,
+        documents: _Documents | TurnDocuments | None = None,
         clock: _Clock | None = None,
         wait_limit: float = 30,
         support_names: Collection[str] = (),
@@ -733,8 +804,16 @@ class Inbox:
         ticket = self._store.get(ticket_id)
         return None if ticket is None else self._present(ticket)
 
-    async def submit(self, letter: Letter) -> Ticket:
-        if self._analyzer is None:
+    async def _resolve_customer(self, started: Ticket) -> None:
+        if self._analyzer is not None:
+            self._track(asyncio.create_task(self._land_customer_triage(started)))
+        if self._documents is not None and not started.taken_over:
+            await self._resolve(started, customer=True)
+
+    async def submit(
+        self, letter: Letter, *, acknowledge: bool = False, check_documents: bool = True,
+    ) -> Ticket:
+        if self._analyzer is None and not acknowledge:
             raise AnalysisUnavailable
         messages = (CustomerMessage(body=letter.body, spoken_at=self._now()),)
         ticket = await asyncio.to_thread(self._store.append, TicketContent(
@@ -742,9 +821,13 @@ class Inbox:
             customer=letter.customer,
             messages=messages,
             credential=secrets.token_urlsafe(32),
+            awaiting_reply=acknowledge and self._documents is not None,
         ))
+        if acknowledge:
+            self._track(asyncio.create_task(self._resolve_customer(ticket)))
+            return self._present(ticket)
         try:
-            return await self._resolve(ticket)
+            return await self._resolve(ticket, check_documents=check_documents)
         except QuoteRejected:
             await asyncio.to_thread(self._store.delete, ticket.id)
             raise
@@ -753,22 +836,32 @@ class Inbox:
         ticket = self._store.get(ticket_id)
         if ticket is None or not _same_credential(ticket.credential, credential):
             raise TicketNotFound(ticket_id)
+        ticket = self._present(ticket)
         return CustomerView(
             id=ticket.id,
             customer=ticket.customer,
             title=ticket.title,
             messages=ticket.messages,
             replies=ticket.replies,
+            awaiting_reply=ticket.awaiting_reply,
         )
 
-    async def append_customer_message(self, ticket_id: str, body: str, *, credential: str) -> Ticket:
+    async def append_customer_message(
+        self, ticket_id: str, body: str, *, credential: str, acknowledge: bool = False,
+    ) -> Ticket:
         message = CustomerMessage(body=body, spoken_at=self._now())
         current = await asyncio.to_thread(self._store.get, ticket_id)
         if current is None or not _same_credential(current.credential, credential):
             raise TicketNotFound(ticket_id)
-        if current.handoff is None and self._analyzer is None:
+        if current.handoff is None and self._analyzer is None and not acknowledge:
             raise AnalysisUnavailable
-        saved, prior_draft = await asyncio.to_thread(self._store.append_message, ticket_id, message)
+        saved, prior_draft = await asyncio.to_thread(
+            self._store.append_message, ticket_id, message,
+            awaiting_reply=acknowledge and self._documents is not None,
+        )
+        if acknowledge:
+            self._track(asyncio.create_task(self._resolve_customer(saved)))
+            return self._present(saved)
         if saved.handoff is not None and (self._analyzer is None or self._documents is None):
             return self._present(saved)
         try:

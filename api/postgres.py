@@ -1,4 +1,4 @@
-from typing import Sequence
+from collections.abc import Callable, Sequence
 
 from psycopg import Connection, IsolationLevel, connect
 from psycopg.types.json import Json
@@ -110,7 +110,9 @@ class PostgresTicketStore:
         assert stored is not None
         return _ticket(stored)
 
-    def append_message(self, ticket_id: str, message: CustomerMessage) -> tuple[Ticket, str | None]:
+    def append_message(
+        self, ticket_id: str, message: CustomerMessage, *, awaiting_reply: bool = False,
+    ) -> tuple[Ticket, str | None]:
         with self._connect() as connection:
             row = connection.execute(
                 _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
@@ -119,7 +121,8 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             latest = _ticket(row)
-            return self._write(connection, latest.with_customer_message(message)), latest.reply_draft
+            updated = latest.with_customer_message(message, awaiting_reply=awaiting_reply)
+            return self._write(connection, updated), latest.reply_draft
 
     def drop_last_message(self, saved: Ticket, prior_draft: str | None) -> Ticket:
         with self._connect() as connection:
@@ -140,10 +143,9 @@ class PostgresTicketStore:
     def land_analysis(
         self,
         started: Ticket,
-        triage: Triage,
+        triage: Triage | None,
         title: str,
-        reply: Reply | None,
-        pending_reason: PendingReason | None,
+        publication: Callable[[], tuple[Reply | None, PendingReason | None]] | None,
         *,
         late: bool,
     ) -> Ticket:
@@ -155,7 +157,7 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(started.id)
             latest = _ticket(row)
-            updated = latest.with_analysis(started, triage, title, reply, pending_reason, late=late)
+            updated = latest.with_analysis(started, triage, title, publication, late=late)
             return latest if updated is latest else self._write(connection, updated)
 
     def mark_stopped_waiting(self, started: Ticket) -> Ticket:
@@ -169,7 +171,9 @@ class PostgresTicketStore:
             latest = _ticket(row)
             if latest.reply_revision != started.reply_revision:
                 return latest
-            return self._write(connection, latest.model_copy(update={"pending_reason": STOPPED_WAITING}))
+            return self._write(connection, latest.model_copy(update={
+                "pending_reason": STOPPED_WAITING, "awaiting_reply": False,
+            }))
 
     def add_reply(self, ticket_id: str, reply: Reply, expected_revision: int | None) -> Ticket:
         with self._connect() as connection:

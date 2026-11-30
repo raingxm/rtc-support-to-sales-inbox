@@ -153,6 +153,7 @@ test("checks a new letter against the source before adding it to the queue", asy
 test("customer and support show the same conversation", async ({ page, request }) => {
   const first = "We want to launch a pilot next month.";
   const second = "My join call returns an invalid token error.";
+  const fallback = "I can't answer this.";
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/customer");
@@ -164,19 +165,20 @@ test("customer and support show the same conversation", async ({ page, request }
   await expect(page).toHaveURL(/\/customer\/RTC-/);
   await expect(page.getByLabel(/password/i)).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "Your name" })).toHaveCount(0);
-  await expect(page.locator(".message p")).toHaveText([first]);
+  await expect(page.locator(".message p")).toHaveText([first, fallback]);
   await expect(page.locator("main")).toContainText("Lumen Field");
 
   await page.getByRole("textbox", { name: "Add a message" }).fill(second);
   await page.getByRole("button", { name: "Send message" }).click();
-  await expect(page.locator(".message p")).toHaveText([first, second]);
+  await expect(page.locator(".message p")).toHaveText([first, fallback, second, fallback]);
 
   const support = await page.context().newPage();
   await support.setViewportSize({ width: 390, height: 844 });
   await signIn(support);
   await support.getByRole("button", { name: /Lumen Field/ }).click();
   await expect(support.locator(".detail")).toContainText("Lumen Field");
-  await expect(support.locator(".message p")).toHaveText([first, second]);
+  await expect(support.locator(".message p")).toHaveText([first, second, fallback, fallback]);
+  await expect(support.locator(".detail").getByText("No documentation page")).toBeVisible();
   const hasOverflow = await support.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(hasOverflow).toBe(false);
 
@@ -187,11 +189,48 @@ test("customer and support show the same conversation", async ({ page, request }
     data: { body: reply },
   });
   expect(sent.ok()).toBeTruthy();
-  await expect(page.locator(".message.desk")).toContainText("Riley Cho");
-  await expect(page.locator(".message.desk p")).toHaveText(reply);
+  await expect(page.locator(".message.desk").last()).toContainText("Riley Cho");
+  await expect(page.locator(".message.desk p").last()).toHaveText(reply);
 
   const later = "The room name is studio-west.";
   await page.getByRole("textbox", { name: "Add a message" }).fill(later);
   await page.getByRole("button", { name: "Send message" }).click();
-  await expect(page.locator(".message p")).toHaveText([first, second, reply, later]);
+  await expect(page.locator(".message p")).toHaveText([first, fallback, second, fallback, reply, later]);
+});
+
+test("retries a TRTC question and resumes with official citations at the same address", async ({ page }) => {
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/customer-tickets", async (route) => {
+    await release.promise;
+    await route.fulfill({ status: 503 });
+  }, { times: 1 });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/customer");
+  await expect(page.getByText(/Which parameters do I pass/)).toBeVisible();
+  await page.getByLabel("Your name").fill("TRTC Pilot");
+  const question = page.getByLabel("Your message");
+  await question.fill("Web SDK v5 怎么进房？");
+  await page.getByRole("button", { name: "Open ticket" }).click();
+  try {
+    await expect(page.getByRole("button", { name: "Sending…" })).toBeDisabled();
+  } finally {
+    release.resolve();
+  }
+  await expect(page.getByRole("main").getByRole("alert")).toContainText("Try again");
+  await expect(question).toHaveValue("Web SDK v5 怎么进房？");
+  await page.getByRole("button", { name: "Open ticket" }).click();
+
+  const citation = page.getByRole("link", { name: /Official TRTC documentation/ });
+  await expect(citation).toHaveAttribute("href", "https://trtc.io/zh/document/48424");
+  await expect(citation).toHaveAttribute("rel", "noreferrer");
+  await expect(page.locator("blockquote")).toContainText("trtc.enterRoom");
+  const address = page.url();
+  await page.goto(address);
+  await page.getByLabel("Add a message").fill("What if the room ID is a string?");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(citation.last()).toHaveAttribute("href", "https://trtc.io/document/48424");
+  await expect(page.locator(".message p").last()).toContainText("strRoomId");
+  await expect(page).toHaveURL(address);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });

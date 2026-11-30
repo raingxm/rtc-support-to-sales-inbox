@@ -30,6 +30,10 @@ const replySchema = z.object({
   body: z.string(),
   author: z.string().nullable(),
   sent_at: z.string().nullable().optional(),
+  citation: z.object({
+    quote: z.string().min(1),
+    url: z.url({ protocol: /^https$/ }),
+  }).nullish(),
 });
 export type Reply = z.infer<typeof replySchema>;
 
@@ -63,6 +67,20 @@ const supportNameKey = "rtc-support-name";
 
 export class SupportSignInRequired extends Error {}
 export class ReplyContextChanged extends Error {}
+
+export async function readWithTimeout<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>) {
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, 8000);
+  try {
+    return await read(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
 
 export function supportToken() {
   return sessionStorage.getItem(supportTokenKey) ?? "";
@@ -243,6 +261,7 @@ const customerSchema = z.object({
     spoken_at: z.string().nullable().optional(),
   })).min(1),
   replies: z.array(replySchema),
+  awaiting_reply: z.boolean().default(false),
 });
 export type CustomerTicket = z.infer<typeof customerSchema>;
 

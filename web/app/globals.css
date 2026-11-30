@@ -107,6 +107,7 @@ h1, h2, h3, h4 { font-weight: 500; }
   padding: 16px;
 }
 .customer-form { display: grid; justify-items: start; gap: 4px; }
+.customer-examples { margin: 8px 0 16px; padding-inline-start: 20px; color: var(--muted); }
 :is(.letter-form, .customer-form, .reply-form, .sign-in, .handoff-form) label {
   font-size: 13px;
   font-weight: 500;
@@ -129,7 +130,8 @@ h1, h2, h3, h4 { font-weight: 500; }
   border-color: var(--ink);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 10%, transparent);
 }
-:is(.letter-form, .customer-form) textarea { resize: none; field-sizing: content; min-height: 9rem; max-height: 18rem; }
+:is(.letter-form textarea, .resize-none) { resize: none; }
+:is(.letter-form, .customer-form) textarea { field-sizing: content; min-height: 9rem; max-height: 18rem; }
 :is(.letter-form, .customer-form) [aria-invalid="true"] { border-color: #8d2c2c; }
 :is(.letter-form, .customer-form) [aria-invalid="true"]:focus,
 :is(.letter-form, .customer-form) [aria-invalid="true"]:focus-visible {
@@ -299,8 +301,18 @@ h1, h2, h3, h4 { font-weight: 500; }
 }
 .customer-thread .message p { margin: 0; }
 .customer-thread .message.desk p { margin-top: 4px; }
+.reply-citation { margin: 12px 0 0; color: var(--ink); }
+.reply-citation blockquote {
+  margin: 0 0 4px;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.reply-citation a { color: var(--blue); text-decoration: underline; }
 .customer-author { color: var(--muted); font-size: 12px; line-height: 16px; font-weight: 500; }
 .customer-status { display: grid; justify-items: start; gap: 8px; color: var(--muted); font-size: 14px; line-height: 20px; }
+.customer-status:empty { display: none; }
 .customer-status strong { color: var(--ink); font-weight: 500; }
 .customer-dock { flex: none; border-top: 1px solid var(--border); background: var(--paper); padding-block: 16px 20px; }
 .customer-compose { display: flex; align-items: flex-end; gap: 8px; }
