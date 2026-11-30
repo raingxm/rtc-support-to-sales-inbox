@@ -262,8 +262,9 @@ const customerSchema = z.object({
   })).min(1),
   replies: z.array(replySchema),
   awaiting_reply: z.boolean().default(false),
+  reply_wait_ms: z.int().positive().nullish(),
 });
-export type CustomerTicket = z.infer<typeof customerSchema>;
+export type CustomerTicket = z.infer<typeof customerSchema> & { replyWaitDeadline: number | null };
 
 async function customerTicket(response: Response, fallback: string) {
   if (response.status === 503) {
@@ -283,7 +284,12 @@ async function customerTicket(response: Response, fallback: string) {
   }
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(fallback);
-  return customerSchema.parse(await response.json());
+  const receivedAt = performance.now();
+  const ticket = customerSchema.parse(await response.json());
+  return {
+    ...ticket,
+    replyWaitDeadline: ticket.reply_wait_ms == null ? null : receivedAt + ticket.reply_wait_ms,
+  };
 }
 
 export async function openCustomerTicket(letter: { customer: string; body: string }) {

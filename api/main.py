@@ -14,7 +14,6 @@ from api.customer_updates import CustomerUpdates
 from api.inbox import (
     AnalysisFailed,
     AnalysisUnavailable,
-    CustomerMessage,
     CustomerView,
     HandbackRejected,
     Handoff,
@@ -42,14 +41,8 @@ def load_local_env(path: Path | None = None) -> None:
     load_dotenv(_ENV_FILE if path is None else path, override=False)
 
 
-class CustomerEntrance(BaseModel):
-    id: str
+class CustomerEntrance(CustomerView):
     credential: str
-    customer: str
-    title: str
-    messages: tuple[CustomerMessage, ...]
-    replies: tuple[Reply, ...]
-    awaiting_reply: bool = False
 
 
 class MessageBody(BaseModel):
@@ -120,18 +113,6 @@ def _open_customer(inbox: Inbox, ticket_id: str, credential: str) -> CustomerVie
         raise HTTPException(status_code=404, detail="Ticket not found.") from None
 
 
-def _entrance_from_ticket(ticket: Ticket) -> CustomerEntrance:
-    return CustomerEntrance(
-        id=ticket.id,
-        credential=ticket.credential,
-        customer=ticket.customer,
-        title=ticket.title,
-        messages=ticket.messages,
-        replies=ticket.replies,
-        awaiting_reply=ticket.awaiting_reply,
-    )
-
-
 def create_app(
     inbox: Inbox | None = None,
     *,
@@ -150,15 +131,20 @@ def create_app(
         opened = inbox if inbox is not None else await asyncio.to_thread(_configured_inbox, dsn)
         opened.use_support_names(person.name for person in configured_staff.values())
         app.state.inbox = opened
-        updates = CustomerUpdates(dsn) if dsn else None
+        updates = CustomerUpdates(dsn or None)
         app.state.customer_updates = updates
-        listener = asyncio.create_task(updates.listen()) if updates is not None else None
+        if not dsn:
+            loop = asyncio.get_running_loop()
+            opened.use_local_customer_updates(lambda ticket_id: loop.call_soon_threadsafe(updates.updated, ticket_id))
+        listener = asyncio.create_task(updates.listen()) if dsn else None
         try:
             yield
         finally:
-            if updates is not None and listener is not None:
+            if listener is not None:
                 updates.stop()
                 await listener
+            else:
+                opened.use_local_customer_updates(None)
 
     app = FastAPI(title="RTC Support-to-Sales Inbox", lifespan=lifespan)
 
@@ -263,7 +249,8 @@ def create_app(
 
     @app.post("/customer-tickets", status_code=201)
     async def open_customer_ticket(letter: Letter, active_inbox: InboxDependency) -> CustomerEntrance:
-        return _entrance_from_ticket(await active_inbox.submit(letter, acknowledge=True))
+        ticket = await active_inbox.submit(letter, acknowledge=True)
+        return _entrance(active_inbox.customer_view(ticket), ticket.credential)
 
     @app.get("/customer-tickets/{ticket_id}/{credential}")
     def read_customer_ticket(
@@ -281,9 +268,7 @@ def create_app(
         active_inbox: InboxDependency,
     ) -> Response:
         _open_customer(active_inbox, ticket_id, credential)
-        updates: CustomerUpdates | None = request.app.state.customer_updates
-        if updates is None:
-            return Response(status_code=204)
+        updates: CustomerUpdates = request.app.state.customer_updates
         return StreamingResponse(
             updates.events(ticket_id),
             media_type="text/event-stream",
@@ -305,7 +290,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Ticket not found.") from None
         except ValidationError:
             raise HTTPException(status_code=422, detail="Write a message.") from None
-        return _entrance_from_ticket(ticket)
+        return _entrance(active_inbox.customer_view(ticket), ticket.credential)
 
     return app
 

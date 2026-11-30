@@ -102,14 +102,13 @@ type TicketView =
   | { status: "error" }
   | { status: "ready"; ticket: CustomerRecord };
 
-const refreshDelayMs = 2000;
-
 function sameConversation(current: CustomerRecord, next: CustomerRecord) {
   return current.title === next.title
     && current.awaiting_reply === next.awaiting_reply
     && current.messages.length === next.messages.length
     && current.replies.length === next.replies.length
-    && current.messages.every((message, index) => message.body === next.messages[index]?.body)
+    && current.messages.every((message, index) =>
+      message.body === next.messages[index]?.body && message.spoken_at === next.messages[index]?.spoken_at)
     && current.replies.every((reply, index) =>
       reply.body === next.replies[index]?.body && reply.author === next.replies[index]?.author);
 }
@@ -168,10 +167,20 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
   const [body, setBody] = useState("");
   const [submission, setSubmission] = useState<Submission>({ status: "idle" });
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [expiredDeadline, setExpiredDeadline] = useState<number | null>(null);
   const messageField = useRef<HTMLTextAreaElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const pending = submission.status === "pending";
   const messageInvalid = submission.status === "invalid" && !body.trim();
+  const ticket = view.status === "ready" ? view.ticket : undefined;
+  const deadline = ticket?.replyWaitDeadline ?? null;
+  const awaitingReply = ticket?.awaiting_reply && (deadline === null || deadline !== expiredDeadline);
+
+  useEffect(() => {
+    if (deadline === null) return;
+    const timer = window.setTimeout(() => setExpiredDeadline(deadline), Math.max(0, deadline - performance.now()));
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -191,10 +200,11 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
     const controller = new AbortController();
     let refreshing = false;
     let refreshAgain = false;
-    let timer = 0;
+    let retryTimer: number | undefined;
 
-    async function refresh() {
+    async function refresh(allowRetry: boolean) {
       if (controller.signal.aborted) return;
+      window.clearTimeout(retryTimer);
       if (refreshing) {
         refreshAgain = true;
         return;
@@ -213,42 +223,19 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
             });
           }
         } catch {
-          // A missed refresh leaves the conversation already on screen.
+          if (allowRetry && !refreshAgain && !controller.signal.aborted) {
+            retryTimer = window.setTimeout(() => void refresh(false), 1000);
+          }
         }
       } while (refreshAgain && !controller.signal.aborted);
       refreshing = false;
     }
 
-    async function refreshWhenVisible() {
-      if (document.visibilityState === "visible") await refresh();
-    }
-
-    function schedule() {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        void refreshWhenVisible().finally(() => {
-          if (!controller.signal.aborted) schedule();
-        });
-      }, refreshDelayMs);
-    }
-
-    function onVisible() {
-      if (document.visibilityState !== "visible") return;
-      window.clearTimeout(timer);
-      void refresh().finally(() => {
-        if (!controller.signal.aborted) schedule();
-      });
-    }
-
-    const unsubscribe = subscribeToCustomerTicket(ticketId, credential, refresh);
-    // Poll while system replies and customer messages still rely on the existing refresh path.
-    schedule();
-    document.addEventListener("visibilitychange", onVisible);
+    const unsubscribe = subscribeToCustomerTicket(ticketId, credential, () => void refresh(true));
     return () => {
       unsubscribe();
       controller.abort();
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisible);
+      window.clearTimeout(retryTimer);
     };
   }, [ticketId, credential, view.status]);
 
@@ -271,7 +258,8 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
       const ticket = await appendCustomerMessage(view.ticket.id, view.ticket.credential, body);
       setBody("");
       setSubmission({ status: "idle" });
-      setView((current) => current.status === "ready" && olderThan(current.ticket, ticket)
+      // The event-triggered read may already include this message and a newer waiting state.
+      setView((current) => current.status === "ready" && current.ticket.messages.length >= ticket.messages.length
         ? current
         : { status: "ready", ticket });
     } catch (error) {
@@ -282,7 +270,6 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
     }
   }
 
-  const ticket = view.status === "ready" ? view.ticket : undefined;
   const turns = ticket ? threadTurns(ticket) : [];
   const lastTurn = turns.at(-1);
 
@@ -337,7 +324,7 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
             )
           ))}
           <div className="customer-status" role="status">
-            {pending ? "Sending…" : ticket?.awaiting_reply
+            {pending ? "Sending…" : awaitingReply
               ? "Message received. Checking official TRTC documentation…"
               : lastTurn?.role === "customer" ? "Message received. You can add more details here." : null}
           </div>

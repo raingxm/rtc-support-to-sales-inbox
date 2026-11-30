@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import { randomUUID } from "node:crypto";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 const supportHeaders = { Authorization: "Bearer playwright-support-token" };
 
@@ -264,6 +265,152 @@ test("customer reads across the subscription gap and receives a reply from a sec
   await expect(page.locator(".message.desk").last()).toContainText("Riley Cho");
   await expect(page.locator(".message.desk p").last()).toHaveText(reply);
 });
+
+async function observeTicketEvents(page: Page) {
+  const session = await page.context().newCDPSession(page);
+  const events: { eventName: string; data: string }[] = [];
+  session.on("Network.eventSourceMessageReceived", ({ eventName, data }) => events.push({ eventName, data }));
+  await session.send("Network.enable");
+  return events;
+}
+
+test("another customer tab reads an appended message through SSE without duplicates", async ({ page, request }) => {
+  const created = await request.post("/api/customer-tickets", {
+    data: { customer: "Two Tabs", body: "Can you check our room setup?" },
+  });
+  expect(created.status()).toBe(201);
+  const { id, credential } = await created.json();
+  const address = "/customer/" + id + "/" + credential;
+  const other = await page.context().newPage();
+  const events = await observeTicketEvents(other);
+  const now = new Date();
+  await other.clock.install({ time: now });
+  await other.clock.pauseAt(new Date(now.getTime() + 1000));
+  await other.goto(address);
+  await page.goto(address);
+  await expect(other.locator(".message.desk p")).toHaveText("I can't answer this.");
+  await expect.poll(() => events.some(({ eventName }) => eventName === "ready")).toBe(true);
+  events.length = 0;
+
+  const followUp = "The room name is studio-west.";
+  const sentIn = (tab: Page) => tab.getByLabel("Conversation").getByText(followUp, { exact: true });
+  const reread = other.waitForResponse(async (response) =>
+    new URL(response.url()).pathname === "/api/customer-tickets/" + id + "/" + credential
+    && response.request().method() === "GET" && response.ok()
+    && (await response.json()).messages.some(({ body }: { body: string }) => body === followUp),
+  );
+  const releasePost = Promise.withResolvers<void>();
+  await page.route("**/api/customer-tickets/" + id + "/" + credential + "/messages", async (route) => {
+    const response = await route.fetch();
+    await releasePost.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await page.getByLabel("Add a message").fill(followUp);
+    await page.getByRole("button", { name: "Send message" }).click();
+    await reread;
+    await expect(sentIn(page)).toHaveCount(1);
+  } finally {
+    releasePost.resolve();
+  }
+  await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
+  await expect.poll(() => events.some(({ eventName }) => eventName === "updated")).toBe(true);
+  expect(events.every(({ data }) => data === "{}")).toBe(true);
+  await expect(sentIn(other)).toHaveCount(1);
+  await expect(sentIn(page)).toHaveCount(1);
+  await expect(page.locator(".message.desk")).toHaveCount(2);
+});
+
+for (const turn of ["normal", "late", "draft"] as const) {
+  test(`customer ticket receives the right updates for a ${turn} document answer`, async ({ page, request }) => {
+    const created = await request.post("/api/customer-tickets", {
+      data: { customer: "Documents " + turn, body: "We want to launch a pilot next month." },
+    });
+    expect(created.status()).toBe(201);
+    const { id, credential } = await created.json();
+    const supportPath = "/api/tickets/" + id;
+    const ticketPath = "/api/customer-tickets/" + id + "/" + credential;
+    const readSupport = async () => (await request.get(supportPath, { headers: supportHeaders })).json();
+    await expect.poll(async () => (await readSupport()).triage?.kind).toBe("mixed");
+    expect((await request.post(supportPath + "/handoff", {
+      headers: supportHeaders,
+      data: { owner: "Maya Chen" },
+    })).ok()).toBe(true);
+
+    const events = await observeTicketEvents(page);
+    const now = new Date();
+    await page.clock.install({ time: new Date(now.getTime() + 120000) });
+    await page.clock.pauseAt(new Date(now.getTime() + 121000));
+    await page.goto("/customer/" + id + "/" + credential);
+    await expect(page.locator(".message.desk p")).toHaveText("I can't answer this.");
+    await expect.poll(() => events.some(({ eventName }) => eventName === "ready")).toBe(true);
+    const releaseKey = randomUUID();
+    const question = "Which parameters does TRTC Web SDK v5 need to join a room? [release-documents:" + releaseKey + "]";
+    const messageRead = page.waitForResponse(async (response) =>
+      new URL(response.url()).pathname === ticketPath && response.request().method() === "GET" && response.ok()
+      && (await response.json()).messages.at(-1)?.body === question,
+    );
+    await page.getByLabel("Add a message").fill(question);
+    await page.getByRole("button", { name: "Send message" }).click();
+    await messageRead;
+    const waiting = page.getByRole("status").filter({ hasText: "Checking official TRTC documentation" });
+    await expect(waiting).toBeVisible();
+    const citation = page.getByRole("link", { name: /Official TRTC documentation/ });
+    await expect(citation).toHaveCount(0);
+
+    if (turn !== "normal") {
+      // The waiting hint has its own deadline even when reads fail and the browser clock is ahead.
+      const refuseRead = (route: Route) => route.abort();
+      await page.route("**" + ticketPath, refuseRead);
+      await page.clock.runFor(3000);
+      await expect(waiting).toBeVisible();
+      await page.clock.runFor(3100);
+      await expect(waiting).toHaveCount(0);
+      await expect(citation).toHaveCount(0);
+      await expect.poll(async () => (await readSupport()).pending?.reason, { timeout: 10000 }).toBe("stopped-waiting");
+      await page.unroute("**" + ticketPath, refuseRead);
+    }
+
+    if (turn === "draft") {
+      const manual = "I will check your room parameters.";
+      expect((await request.post(supportPath + "/replies", {
+        headers: supportHeaders,
+        data: { body: manual },
+      })).ok()).toBe(true);
+      await expect(page.getByText(manual, { exact: true })).toBeVisible();
+    }
+
+    events.length = 0;
+    const failedRead = turn === "normal"
+      ? page.waitForEvent("requestfailed", (request) => new URL(request.url()).pathname === ticketPath)
+      : undefined;
+    if (failedRead) await page.route("**" + ticketPath, (route) => route.abort(), { times: 1 });
+    expect((await request.post("http://127.0.0.1:8100/__test__/documents/" + releaseKey)).status()).toBe(204);
+    if (failedRead) {
+      await failedRead;
+      await page.clock.resume();
+    }
+    if (turn === "draft") {
+      await expect.poll(async () => (await readSupport()).reply_draft).toContain("trtc.enterRoom");
+      await expect(citation).toHaveCount(0);
+      expect(events).toEqual([]);
+    } else {
+      await expect(citation).toHaveAttribute("href", "https://trtc.io/document/48424");
+      await expect(page.locator("blockquote")).toContainText("trtc.enterRoom");
+      await expect(waiting).toHaveCount(0);
+      expect(events).toContainEqual({ eventName: "updated", data: "{}" });
+    }
+
+    const customer = await (await request.get(ticketPath)).json();
+    expect(customer.title).toBe("We want to launch a pilot next month.");
+    for (const field of ["triage", "handoff", "reply_draft", "pending", "pending_reason", "taken_over", "reply_revision"]) {
+      expect(customer).not.toHaveProperty(field);
+    }
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("We want to launch a pilot next month.");
+    await expect(page.getByText(/Maya Chen|Check the recording failures|stopped waiting|reply draft/i)).toHaveCount(0);
+    expect(events.every(({ data }) => data === "{}")).toBe(true);
+  });
+}
 
 test("retries a TRTC question and resumes with official citations at the same address", async ({ page }) => {
   const release = Promise.withResolvers<void>();
