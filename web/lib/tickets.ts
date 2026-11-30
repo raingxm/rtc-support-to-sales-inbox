@@ -311,11 +311,67 @@ function customerTicketUrl(ticketId: string, credential: string) {
   return "/api/customer-tickets/" + encodeURIComponent(ticketId) + "/" + encodeURIComponent(credential);
 }
 
-export function subscribeToCustomerTicket(ticketId: string, credential: string, refresh: () => void) {
-  const events = new EventSource(customerTicketUrl(ticketId, credential) + "/events");
-  events.addEventListener("ready", refresh);
-  events.addEventListener("updated", refresh);
-  return () => events.close();
+export function subscribeToCustomerTicket(
+  ticketId: string,
+  credential: string,
+  onEvent: (event: "ready" | "updated" | "unavailable") => void,
+) {
+  const url = customerTicketUrl(ticketId, credential) + "/events";
+  let events: EventSource | undefined;
+  let retryTimer: number | undefined;
+  let heartbeatTimer: number | undefined;
+  let retryDelay = 1000;
+
+  function closeStream() {
+    events?.close();
+    events = undefined;
+    window.clearTimeout(retryTimer);
+    window.clearTimeout(heartbeatTimer);
+  }
+
+  function disconnect() {
+    closeStream();
+    onEvent("unavailable");
+  }
+
+  function reconnect() {
+    disconnect();
+    retryTimer = window.setTimeout(connect, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 4000);
+  }
+
+  function expectNextEvent() {
+    // The API sends a heartbeat after 15 seconds without a signal.
+    window.clearTimeout(heartbeatTimer);
+    heartbeatTimer = window.setTimeout(reconnect, 45_000);
+  }
+
+  function connect() {
+    window.clearTimeout(retryTimer);
+    if (events || !navigator.onLine) return;
+    events = new EventSource(url);
+    expectNextEvent();
+    events.addEventListener("heartbeat", expectNextEvent);
+    events.addEventListener("error", reconnect);
+    for (const event of ["ready", "updated", "unavailable"] as const) {
+      events.addEventListener(event, () => {
+        expectNextEvent();
+        if (event === "ready") retryDelay = 1000;
+        onEvent(event);
+      });
+    }
+  }
+
+  window.addEventListener("offline", disconnect);
+  window.addEventListener("online", connect);
+  if (navigator.onLine) connect();
+  else onEvent("unavailable");
+
+  return () => {
+    window.removeEventListener("offline", disconnect);
+    window.removeEventListener("online", connect);
+    closeStream();
+  };
 }
 
 export async function fetchCustomerTicket(ticketId: string, credential: string, signal?: AbortSignal) {

@@ -2,11 +2,12 @@ import asyncio
 import json
 import os
 import socket
-from contextlib import asynccontextmanager, ExitStack
+from contextlib import asynccontextmanager, contextmanager, ExitStack
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
-from threading import Barrier
+from threading import Barrier, Event
 from unittest import IsolatedAsyncioTestCase, skipUnless
+from unittest.mock import patch
 from uuid import uuid4
 
 from psycopg import connect, sql
@@ -55,8 +56,9 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         return Inbox.open(SAMPLES, analyzer=FixedAnalyzer(), store=PostgresTicketStore(self.dsn))
 
     @asynccontextmanager
-    async def serve(self):
-        app = create_app(self.open_inbox(), staff={"test-token": _SUPPORT}, database_url=self.dsn)
+    async def serve(self, *, listener_name=""):
+        dsn = make_conninfo(self.dsn, application_name=listener_name)
+        app = create_app(self.open_inbox(), staff={"test-token": _SUPPORT}, database_url=dsn)
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             server = Server(Config(app, log_config=None, timeout_graceful_shutdown=2))
@@ -92,7 +94,8 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         async with self.serve() as reader_port, self.serve() as writer_port:
             await asyncio.to_thread(self.check_reply_notifications, reader_port, writer_port)
 
-    def check_reply_notifications(self, reader_port, writer_port):
+    @contextmanager
+    def http_requests(self):
         with ExitStack() as connections:
             def request(port, method, path, payload=None, *, support=False):
                 connection = HTTPConnection("127.0.0.1", port, timeout=5)
@@ -105,15 +108,21 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 connections.callback(response.close)
                 return connection, response
 
-            def open_ticket(name):
-                _, response = request(reader_port, "POST", "/customer-tickets", {"customer": name, "body": _PILOT})
-                self.assertEqual(response.status, 201)
-                return json.load(response)
+            yield request
 
-            def event(response):
-                return response.readline() + response.readline() + response.readline()
+    def open_customer_ticket(self, request, port, name):
+        _, response = request(port, "POST", "/customer-tickets", {"customer": name, "body": _PILOT})
+        self.assertEqual(response.status, 201)
+        return json.load(response)
 
-            target, other = open_ticket("Target"), open_ticket("Other")
+    def assert_event(self, response, name):
+        frame = response.readline() + response.readline() + response.readline()
+        self.assertEqual(frame, f"event: {name}\ndata: {{}}\n\n".encode())
+
+    def check_reply_notifications(self, reader_port, writer_port):
+        with self.http_requests() as request:
+            target = self.open_customer_ticket(request, reader_port, "Target")
+            other = self.open_customer_ticket(request, reader_port, "Other")
             target_path = f"/customer-tickets/{target['id']}/{target['credential']}"
             other_path = f"/customer-tickets/{other['id']}/{other['credential']}"
             other_credential_path = f"/customer-tickets/{target['id']}/{other['credential']}"
@@ -123,12 +132,12 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
             for response in (target_events, other_events):
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.headers.get_content_type(), "text/event-stream")
-                self.assertEqual(event(response), b"event: ready\ndata: {}\n\n")
+                self.assert_event(response, "ready")
 
             reply_path = f"/tickets/{target['id']}/replies"
             _, sent = request(writer_port, "POST", reply_path, {"body": "Here is a committed reply"}, support=True)
             self.assertEqual(sent.status, 200)
-            self.assertEqual(event(target_events), b"event: updated\ndata: {}\n\n")
+            self.assert_event(target_events, "updated")
             rejected = request(writer_port, "POST", reply_path, {"body": "Rollback this reply"}, support=True)[1]
             self.assertEqual(rejected.status, 500)
             _, read = request(reader_port, "GET", target_path)
@@ -141,6 +150,60 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 connection.sock.settimeout(0.5)
                 with self.assertRaises(TimeoutError):
                     response.readline()
+
+    async def test_listener_recovery_signals_existing_stream_to_read_replies_in_the_gap(self):
+        listener_name = f"reader_{uuid4().hex}"
+        reader_dsn = make_conninfo(self.dsn, application_name=listener_name)
+        connected = Event()
+        resume_listener = Event()
+
+        def connect_listener(dsn, **kwargs):
+            if dsn != reader_dsn:
+                return connect(dsn, **kwargs)
+            if connected.is_set() and not resume_listener.wait(timeout=10):
+                raise AssertionError("Test did not release the reader's PostgreSQL reconnect")
+            connection = connect(dsn, **kwargs)
+            connected.set()
+            return connection
+
+        # Hold only the reader's reconnect so the real writes must commit in the listener gap.
+        with patch("api.customer_updates.connect", side_effect=connect_listener):
+            async with self.serve(listener_name=listener_name) as reader_port, self.serve() as writer_port:
+                try:
+                    await asyncio.to_thread(
+                        self.check_listener_recovery, reader_port, writer_port, listener_name, resume_listener,
+                    )
+                finally:
+                    resume_listener.set()
+
+    def check_listener_recovery(self, reader_port, writer_port, listener_name, resume_listener):
+        with self.http_requests() as request, connect(self.dsn, autocommit=True) as db:
+            ticket = self.open_customer_ticket(request, reader_port, "Reconnect")
+            read_path = f"/customer-tickets/{ticket['id']}/{ticket['credential']}"
+            reply_path = f"/tickets/{ticket['id']}/replies"
+            _, stream = request(reader_port, "GET", read_path + "/events")
+            self.assertEqual(stream.status, 200)
+            self.assert_event(stream, "ready")
+
+            listener = db.execute(
+                "SELECT pid FROM pg_stat_activity WHERE application_name = %s AND query LIKE 'LISTEN %%'",
+                (listener_name,),
+            ).fetchone()
+            self.assertIsNotNone(listener)
+            self.assertEqual(db.execute("SELECT pg_terminate_backend(%s, 1000)", listener).fetchone(), (True,))
+            self.assert_event(stream, "unavailable")
+
+            replies = ["First reply in the listener gap", "Second reply in the listener gap"]
+            for body in replies:
+                _, sent = request(writer_port, "POST", reply_path, {"body": body}, support=True)
+                self.assertEqual(sent.status, 200)
+
+            # With no further writes, the original stream tells the customer to read the ticket.
+            resume_listener.set()
+            self.assert_event(stream, "ready")
+            _, saved = request(reader_port, "GET", read_path)
+            self.assertEqual(saved.status, 200)
+            self.assertEqual([reply["body"] for reply in json.load(saved)["replies"]], replies)
 
     async def test_reopening_keeps_the_ticket_and_first_handoff(self) -> None:
         inbox = self.open_inbox()

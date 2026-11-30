@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
 
 const supportHeaders = { Authorization: "Bearer playwright-support-token" };
 
@@ -273,6 +273,146 @@ async function observeTicketEvents(page: Page) {
   await session.send("Network.enable");
   return events;
 }
+
+async function openTicketWithInitialReply(request: APIRequestContext, customer: string, body: string) {
+  const created = await request.post("/api/customer-tickets", { data: { customer, body } });
+  expect(created.status()).toBe(201);
+  const { id, credential } = await created.json();
+  const ticketPath = "/api/customer-tickets/" + id + "/" + credential;
+  await expect.poll(async () => {
+    const ticket = await request.get(ticketPath);
+    return (await ticket.json()).replies.at(-1)?.body;
+  }).toBe("I can't answer this.");
+  return { id, ticketPath, address: "/customer/" + id + "/" + credential };
+}
+
+test("customer reconnects and reads replies sent during a browser disconnect in order", async ({ page, request }) => {
+  const question = "Can you check our reconnect setup?";
+  const { id, ticketPath, address } = await openTicketWithInitialReply(request, "Reconnect", question);
+  const events = await observeTicketEvents(page);
+  await page.clock.install();
+  let connections = 0;
+  let available = false;
+  await page.route("**" + ticketPath + "/events", (route) => {
+    connections += 1;
+    return connections === 1 || available ? route.continue() : route.fulfill({ status: 503 });
+  });
+
+  let completedReads = 0;
+  page.on("requestfinished", (request) => {
+    if (new URL(request.url()).pathname === ticketPath && request.method() === "GET") completedReads += 1;
+  });
+  await page.goto(address);
+  await expect(page.locator(".message p")).toHaveText([question, "I can't answer this."]);
+  await expect.poll(() => events.some(({ eventName }) => eventName === "ready")).toBe(true);
+  await expect.poll(() => completedReads).toBe(2);
+  // Move the browser clock beyond the silence timeout before the server sends another frame.
+  await page.clock.fastForward(46_000);
+  await expect(page.getByText("Live updates are disconnected.", { exact: true })).toBeVisible();
+  await expect.poll(() => connections > 1).toBe(true);
+  await page.getByRole("textbox", { name: "Add a message" }).fill("Unsent customer details");
+
+  const gapReplies = ["First reply during the disconnect.", "Second reply during the disconnect."];
+  for (const body of gapReplies) {
+    const sent = await request.post("/api/tickets/" + id + "/replies", { headers: supportHeaders, data: { body } });
+    expect(sent.ok()).toBe(true);
+  }
+  await expect(page.locator(".message p")).toHaveText([question, "I can't answer this."]);
+  expect(completedReads).toBe(2);
+  available = true;
+
+  await expect(page.locator(".message p")).toHaveText([question, "I can't answer this.", ...gapReplies], { timeout: 12000 });
+  await expect(page.getByRole("textbox", { name: "Add a message" })).toHaveValue("Unsent customer details");
+  await expect(page.getByRole("button", { name: "Refresh conversation" })).toBeHidden();
+});
+
+test("customer can refresh the conversation while live updates and ticket reads temporarily fail", async ({ page, request }) => {
+  const question = "Can you check our ticket later?";
+  const { id, ticketPath, address } = await openTicketWithInitialReply(request, "Manual Refresh", question);
+  await page.route("**" + ticketPath + "/events", (route) => route.fulfill({ status: 503 }));
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(address);
+  const refresh = page.getByRole("button", { name: "Refresh conversation" });
+  await expect(page.getByText("Live updates are disconnected.", { exact: true })).toBeVisible();
+  const failRead = (route: Route) => route.fulfill({ status: 503 });
+  await page.route("**" + ticketPath, failRead);
+
+  const reply = "This reply was saved while live updates were unavailable.";
+  const sent = await request.post("/api/tickets/" + id + "/replies", { headers: supportHeaders, data: { body: reply } });
+  expect(sent.ok()).toBe(true);
+  await refresh.click();
+  await expect(page.getByRole("status").filter({ hasText: "Could not refresh the conversation" })).toBeVisible();
+  await expect(page.locator(".message p")).toHaveText([question, "I can't answer this."]);
+
+  await page.unroute("**" + ticketPath, failRead);
+  const read = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === ticketPath && response.request().method() === "GET" && response.ok(),
+  );
+  await refresh.click();
+  await read;
+  await expect(page.locator(".message p")).toHaveText([question, "I can't answer this.", reply]);
+  await expect(refresh).toBeVisible();
+});
+
+test("customer keeps a newer conversation and reads again after notifications during a refresh", async ({ page, request }) => {
+  const question = "Can you check our response ordering?";
+  const { id, ticketPath, address } = await openTicketWithInitialReply(request, "Response Ordering", question);
+  const isTicketRead = (url: string, method: string) => new URL(url).pathname === ticketPath && method === "GET";
+  const events = await observeTicketEvents(page);
+  let completedReads = 0;
+  page.on("requestfinished", (request) => {
+    if (isTicketRead(request.url(), request.method())) completedReads += 1;
+  });
+  await page.goto(address);
+  await expect(page.locator(".message p")).toHaveText([question, "I can't answer this."]);
+  await expect.poll(() => completedReads).toBe(2); // Initial read and the read triggered by ready.
+  events.length = 0;
+
+  const firstRead = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const queuedRead = Promise.withResolvers<void>();
+  const releaseQueued = Promise.withResolvers<void>();
+  let reads = 0;
+  await page.route("**" + ticketPath, async (route) => {
+    reads += 1;
+    const isFirst = reads === 1;
+    const response = await route.fetch();
+    (isFirst ? firstRead : queuedRead).resolve();
+    await (isFirst ? releaseFirst : releaseQueued).promise;
+    await route.fulfill({ response });
+  });
+
+  const sendReply = (body: string) => request.post("/api/tickets/" + id + "/replies", {
+    headers: supportHeaders, data: { body },
+  });
+  const firstReply = "The response saved before the held read.";
+  const followUp = "These details were saved while that read was held.";
+  const finalReply = "The response saved after the held read.";
+  try {
+    expect((await sendReply(firstReply)).ok()).toBe(true);
+    await firstRead.promise;
+
+    await page.getByRole("textbox", { name: "Add a message" }).fill(followUp);
+    await page.getByRole("button", { name: "Send message" }).click();
+    const throughFollowUp = [question, "I can't answer this.", firstReply, followUp];
+    await expect(page.locator(".message p")).toHaveText(throughFollowUp);
+    await expect.poll(() => events.filter(({ eventName }) => eventName === "updated").length).toBe(2);
+    expect((await sendReply(finalReply)).ok()).toBe(true);
+    await expect.poll(() => events.filter(({ eventName }) => eventName === "updated").length).toBe(3);
+    expect(reads).toBe(1);
+
+    releaseFirst.resolve();
+    await queuedRead.promise;
+    await expect(page.locator(".message p")).toHaveText(throughFollowUp);
+    releaseQueued.resolve();
+    await expect(page.locator(".message p")).toHaveText([...throughFollowUp, finalReply]);
+    expect(reads).toBe(2);
+  } finally {
+    releaseFirst.resolve();
+    releaseQueued.resolve();
+  }
+});
 
 test("another customer tab reads an appended message through SSE without duplicates", async ({ page, request }) => {
   const created = await request.post("/api/customer-tickets", {
