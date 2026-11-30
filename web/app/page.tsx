@@ -6,8 +6,9 @@ import {
 } from "lucide-react";
 import { type FormEvent, type ReactNode, type Ref, useEffect, useRef, useState } from "react";
 import { DeskFrame } from "./frame";
+import { ReplyCitation } from "./reply-citation";
 import {
-  createHandoff, fetchTicket, handBack as requestHandBack, LetterSubmissionError, listTickets, owners,
+  createHandoff, fetchTicket, handBack as requestHandBack, LetterSubmissionError, listTickets, owners, readWithTimeout,
   ReplyContextChanged, sendReply, signIn, submitLetter,
   withdrawHandoff,
   supportName, supportToken, SupportSignInRequired, type EvidenceSpan, type Owner, type Ticket,
@@ -249,7 +250,7 @@ function HandoffForm({ ticket, onUpdated }: {
 
 function highlightMessage(characters: string[], evidence: EvidenceSpan[]) {
   const spans: EvidenceSpan[] = [];
-  for (const span of evidence.toSorted((a, b) => a.start - b.start)) {
+  for (const span of [...evidence].sort((a, b) => a.start - b.start)) {
     const last = spans.at(-1);
     if (last && span.start < last.end) {
       last.end = Math.max(last.end, span.end);
@@ -418,6 +419,7 @@ function TicketDetail({ ticket, onUpdated, headingRef }: {
             <div className="message" key={"reply-" + index}>
               <h3 className="eyebrow">{reply.author ?? "Relay Desk"}</h3>
               <p>{reply.body}</p>
+              <ReplyCitation citation={reply.citation} />
             </div>
           ))}
         </div>
@@ -550,9 +552,10 @@ export default function InboxPage() {
       return;
     }
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
-    listTickets(signal).then(
-      (tickets) => setInbox({ status: "ready", tickets, name: supportName() }),
+    void readWithTimeout(controller.signal, listTickets).then(
+      (tickets) => {
+        if (!controller.signal.aborted) setInbox({ status: "ready", tickets, name: supportName() });
+      },
       (error) => {
         if (controller.signal.aborted) return;
         setInbox(error instanceof SupportSignInRequired ? { status: "signed-out" } : { status: "error" });
@@ -597,8 +600,7 @@ export default function InboxPage() {
       const writes = ticketWrites.current;
       try {
         if (document.visibilityState === "hidden") return;
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
-        const updated = await fetchTicket(ticketId, signal);
+        const updated = await readWithTimeout(controller.signal, (signal) => fetchTicket(ticketId, signal));
         if (controller.signal.aborted || writes !== ticketWrites.current || !updated) return;
         setInbox((current) => withUpdatedTicket(current, updated));
       } catch (error) {

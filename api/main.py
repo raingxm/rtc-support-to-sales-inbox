@@ -32,6 +32,7 @@ from api.inbox import (
 )
 from api.model_analyzer import configured_analyzer
 from api.postgres import PostgresTicketStore
+from api.trtc_documents import configured_documents
 
 _ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 
@@ -47,6 +48,7 @@ class CustomerEntrance(BaseModel):
     title: str
     messages: tuple[CustomerMessage, ...]
     replies: tuple[Reply, ...]
+    awaiting_reply: bool = False
 
 
 class MessageBody(BaseModel):
@@ -85,7 +87,7 @@ def _configured_inbox() -> Inbox:
     load_local_env()
     database_url = os.getenv("DATABASE_URL", "").strip()
     store = PostgresTicketStore(database_url) if database_url else None
-    return Inbox.open(SAMPLES, analyzer=configured_analyzer(), store=store)
+    return Inbox.open(SAMPLES, analyzer=configured_analyzer(), store=store, documents=configured_documents())
 
 
 def _request_inbox(request: Request) -> Inbox:
@@ -117,6 +119,7 @@ def _entrance_from_ticket(ticket: Ticket) -> CustomerEntrance:
         title=ticket.title,
         messages=ticket.messages,
         replies=ticket.replies,
+        awaiting_reply=ticket.awaiting_reply,
     )
 
 
@@ -160,7 +163,7 @@ def create_app(
         active_inbox: InboxDependency,
     ) -> Ticket:
         try:
-            return await active_inbox.submit(letter)
+            return await active_inbox.submit(letter, check_documents=False)
         except AnalysisUnavailable:
             raise HTTPException(status_code=503, detail="Letter analysis is not configured.") from None
         except AnalysisFailed:
@@ -239,12 +242,7 @@ def create_app(
 
     @app.post("/customer-tickets", status_code=201)
     async def open_customer_ticket(letter: Letter, active_inbox: InboxDependency) -> CustomerEntrance:
-        try:
-            return _entrance_from_ticket(await active_inbox.submit(letter))
-        except AnalysisUnavailable:
-            raise HTTPException(status_code=503, detail="Letter analysis is not configured.") from None
-        except AnalysisFailed:
-            raise HTTPException(status_code=502, detail="The model could not analyze this letter.") from None
+        return _entrance_from_ticket(await active_inbox.submit(letter, acknowledge=True))
 
     @app.get("/customer-tickets/{ticket_id}/{credential}")
     def read_customer_ticket(
@@ -266,16 +264,12 @@ def create_app(
     ) -> CustomerEntrance:
         try:
             ticket = await active_inbox.append_customer_message(
-                ticket_id, message.body, credential=credential,
+                ticket_id, message.body, credential=credential, acknowledge=True,
             )
         except TicketNotFound:
             raise HTTPException(status_code=404, detail="Ticket not found.") from None
         except ValidationError:
             raise HTTPException(status_code=422, detail="Write a message.") from None
-        except AnalysisUnavailable:
-            raise HTTPException(status_code=503, detail="Letter analysis is not configured.") from None
-        except AnalysisFailed:
-            raise HTTPException(status_code=502, detail="The model could not analyze this letter.") from None
         return _entrance_from_ticket(ticket)
 
     return app

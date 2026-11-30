@@ -1,0 +1,283 @@
+import asyncio
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Event
+
+from api.inbox import DocumentationPage, Inbox, Letter, SupportPerson, _Draft
+from api.trtc_documents import ReadingPage, TrtcDocuments
+from api.trtc_topics import PASSAGES, candidates
+from tests.trtc_pilot_cases import CASES
+from tests.trtc_reading_pages import JOIN, WEB_EN, WEB_ZH, reading_page, reading_pages
+
+
+class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
+    person = SupportPerson(name="Riley")
+
+    async def settled(self, inbox, ticket):
+        async with asyncio.timeout(2):
+            while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
+                await asyncio.sleep(0.005)
+        return view
+
+    async def test_saved_ticket_address_opens_while_document_lookup_is_waiting(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class Documents:
+            async def open(self, body):
+                started.set()
+                await release.wait()
+                return DocumentationPage(
+                    url="https://trtc.io/document/48424",
+                    quote="Call trtc.enterRoom() to enter the room.",
+                    explanation="Use TRTC Web SDK v5 to join the room.",
+                )
+
+        inbox = Inbox(documents=Documents())
+        ticket = await inbox.submit(
+            Letter(customer="Pilot", body="How do I join a room with Web v5?"),
+            acknowledge=True,
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            view = inbox.open_customer(ticket.id, ticket.credential)
+            self.assertTrue(view.awaiting_reply)
+            self.assertEqual(view.messages[0].body, "How do I join a room with Web v5?")
+            self.assertEqual(view.replies, ())
+        finally:
+            release.set()
+
+        view = await self.settled(inbox, ticket)
+        self.assertIn("Web SDK v5", view.replies[0].body)
+        self.assertEqual(view.replies[0].citation.url, "https://trtc.io/document/48424")
+        self.assertIsNone(inbox.get(ticket.id, self.person).pending)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.index = Path(directory.name) / "pilot.sqlite3"
+        self.pages = reading_pages()
+        self.now_at = datetime(2026, 11, 19, tzinfo=timezone.utc)
+        self.docs = TrtcDocuments(self.index, fetch=self.pages.__getitem__, now=self.now)
+        self.inbox = Inbox(documents=self.docs, clock=self)
+
+    def now(self):
+        return self.now_at
+
+    async def ask(self, question, inbox=None):
+        inbox = inbox or self.inbox
+        ticket = await inbox.submit(Letter(customer="Pilot", body=question), acknowledge=True)
+        return ticket, await self.settled(inbox, ticket)
+
+    async def test_trial_questions_have_independent_retrieval_and_reply_expectations(self):
+        for case in CASES:
+            with self.subTest(case=case.name):
+                matches = candidates([case.question])[:5]
+                if case.passage:
+                    self.assertIn(case.passage, {passage.key for passage, _ in matches})
+                else:
+                    self.assertEqual(matches, ())
+                ticket, view = await self.ask(case.question)
+                reply, = view.replies
+                self.assertIn(case.expected_reply, reply.body)
+                pending = self.inbox.get(ticket.id, self.person).pending
+                if case.passage:
+                    expected_urls = next(p.urls for p in PASSAGES if p.key == case.passage)
+                    self.assertIn(reply.citation.url, expected_urls)
+                    self.assertIn(case.expected_quote, reply.citation.quote)
+                    self.assertIsNone(pending)
+                else:
+                    self.assertIsNone(reply.citation)
+                    self.assertEqual(pending.reason, "documentation-unopened")
+
+    async def test_related_follow_up_uses_same_address_and_current_language(self):
+        ticket, _ = await self.ask(CASES[0].question)
+        later = await self.inbox.append_customer_message(
+            ticket.id, "What if the room ID is a string?", credential=ticket.credential, acknowledge=True,
+        )
+        view = await self.settled(self.inbox, later)
+        self.assertEqual(view.id, ticket.id)
+        self.assertEqual(len(view.messages), 2)
+        self.assertIn("pass strRoomId", view.replies[-1].body)
+        self.assertEqual(view.replies[-1].citation.url, WEB_EN)
+
+    async def test_unsupported_platform_product_and_sdk_versions_go_to_support(self):
+        for question in (
+            "How do I join a room with the Zoom Video SDK Web v5?",
+            "How do I join a room with Cisco Webex Web SDK v5?",
+            "How do I use the Acme Web SDK v5 to join a room?",
+            "How do I join a room with TRTC Web SDK v4?",
+            "How do I join a room with TRTC Web SDK v6?",
+            "How do I use enterRoom with TRTC Web SDK v6?",
+            "How do I join a room with SDK 6.0 on TRTC Web?",
+            "TRTC Web SDK v5: why does enterRoom fail with 12344?",
+            "Does camera flash work on OHOS in App SDK 13.4? I saw it in 13.5.",
+            "Does Web SDK v5 report Android native error -3301?",
+            "Can TRTC cloud recording save each participant separately to AWS S3?",
+            "Using TRTC Web SDK v4, can the local SDK record each participant separately?",
+            "Can you check whether recording 998 was saved separately?",
+        ):
+            with self.subTest(question=question):
+                ticket, view = await self.ask(question)
+                self.assertIsNone(view.replies[0].citation)
+                self.assertEqual(self.inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
+
+    async def test_follow_up_does_not_reuse_web_v5_after_a_platform_or_version_correction(self):
+        for correction in ("Actually, we're on v4.", "Actually, we're using Flutter."):
+            with self.subTest(correction=correction):
+                ticket, _ = await self.ask(CASES[6].question)
+                for body in (correction, "How do I join the room?"):
+                    ticket = await self.inbox.append_customer_message(
+                        ticket.id, body, credential=ticket.credential, acknowledge=True,
+                    )
+                    view = await self.settled(self.inbox, ticket)
+                self.assertIsNone(view.replies[-1].citation)
+                self.assertEqual(self.inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
+
+    async def test_an_official_passage_must_support_all_claims_in_the_reply(self):
+        for url in ("https://trtc.io/document/39426", "https://trtc.io/zh/document/39426"):
+            self.pages[url] = reading_page("TRTC SDK 13.5", "OHOS: Removed support for camera flash.")
+        for url in ("https://trtc.io/document/40140", "https://trtc.io/zh/document/40140"):
+            self.pages[url] = reading_page("-3301", "Failed to enter the room. Reinstall the app.")
+        for question in (CASES[8].question, CASES[1].question):
+            with self.subTest(question=question):
+                ticket, view = await self.ask(question)
+                self.assertIsNone(view.replies[-1].citation)
+                self.assertEqual(self.inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
+
+    async def test_missing_web_version_asks_for_package_and_preserves_customer_log_context(self):
+        _, view = await self.ask("How do I join a room with the TRTC Web SDK?")
+        self.assertIn("package.json", view.replies[0].body)
+
+        redacted = asyncio.Future()
+
+        class Analyzer:
+            async def draft(self, body):
+                redacted.set_result(body)
+                return _Draft(title="Native login issue", kind="support", summary="Check authentication.",
+                              support_steps=[], questions=[], evidence=[])
+
+        inbox = Inbox(analyzer=Analyzer(), documents=self.docs, clock=self)
+        question = "Android SDK 13.5 at 11:30 UTC: -100018\nUserSig=fake-sig\nSDKSecretKey=fake-key"
+        _, view = await self.ask(question, inbox)
+        self.assertEqual(view.messages[0].body, question)
+        self.assertIn("UserSig verification failed", view.replies[0].body)
+        model_input = await asyncio.wait_for(redacted, 1)
+        self.assertIn("Android SDK 13.5 at 11:30 UTC: -100018", model_input)
+        self.assertNotIn("fake-sig", model_input)
+        self.assertNotIn("fake-key", model_input)
+
+    async def test_cache_is_reused_before_but_not_at_or_after_48_hours(self):
+        checked_at = self.now()
+        await self.ask(CASES[6].question)
+        self.pages[WEB_EN] = ReadingPage(429)
+        self.pages[WEB_ZH] = ReadingPage(503)
+        for elapsed in (timedelta(hours=47, minutes=59), timedelta(hours=48), timedelta(hours=49)):
+            with self.subTest(elapsed=elapsed):
+                self.now_at = checked_at + elapsed
+                ticket, view = await self.ask(CASES[6].question)
+                self.assertEqual(view.replies[0].citation is not None, elapsed < timedelta(hours=48))
+                self.assertEqual(self.inbox.get(ticket.id, self.person).pending is None, elapsed < timedelta(hours=48))
+
+    async def test_404_410_and_deleted_quote_invalidate_cache_even_after_next_outage(self):
+        for response in (
+            ReadingPage(404),
+            ReadingPage(410),
+            ReadingPage(200, f"<article><p>API removed</p><script>{JOIN}</script></article>"),
+        ):
+            with self.subTest(status=response.status):
+                self.pages[WEB_EN] = reading_page(JOIN)
+                self.pages[WEB_ZH] = ReadingPage(503)
+                _, view = await self.ask(CASES[6].question)
+                self.assertIsNotNone(view.replies[0].citation)
+                self.pages[WEB_EN] = response
+                _, view = await self.ask(CASES[6].question)
+                self.assertIsNone(view.replies[0].citation)
+                self.pages[WEB_EN] = ReadingPage(503)
+                _, view = await self.ask(CASES[6].question)
+                self.assertIsNone(view.replies[0].citation)
+
+    async def test_reimport_replaces_paragraphs_and_keeps_duplicate_imports_idempotent(self):
+        initial_count = await asyncio.to_thread(self.docs.reimport)
+        self.assertEqual(await asyncio.to_thread(self.docs.reimport), initial_count)
+        changed = JOIN.replace("1234", "7654")
+        self.pages[WEB_EN] = reading_page(changed, "If you need to use a string type roomId, use strRoomId.")
+        self.assertEqual(await asyncio.to_thread(self.docs.reimport), initial_count)
+        self.assertEqual(await asyncio.to_thread(self.docs.reimport), initial_count)
+        self.pages[WEB_EN] = ReadingPage(503)
+        _, view = await self.ask(CASES[6].question)
+        self.assertEqual(view.replies[0].citation.quote, changed)
+
+    async def test_an_older_read_cannot_restore_a_passage_after_a_newer_gone_response(self):
+        first_read = Event()
+        release = Event()
+
+        def fetch(url):
+            if url == WEB_ZH:
+                return ReadingPage(503)
+            if first_read.is_set():
+                return ReadingPage(410)
+            first_read.set()
+            if not release.wait(2):
+                raise TimeoutError
+            return reading_page(JOIN)
+
+        inbox = Inbox(documents=TrtcDocuments(self.index, fetch=fetch, now=self.now), clock=self)
+        older = await inbox.submit(Letter(customer="Old read", body=CASES[6].question), acknowledge=True)
+        try:
+            self.assertTrue(await asyncio.to_thread(first_read.wait, 1))
+            _, newer = await self.ask(CASES[6].question, inbox)
+            self.assertIsNone(newer.replies[0].citation)
+        finally:
+            release.set()
+        view = await self.settled(inbox, older)
+        self.assertIsNone(view.replies[0].citation)
+
+    async def test_unreadable_index_leaves_saved_ticket_in_support_queue(self):
+        self.index.write_text("not a database", encoding="utf-8")
+        ticket, view = await self.ask(CASES[6].question)
+        self.assertEqual(view.messages[0].body, CASES[6].question)
+        self.assertIsNone(view.replies[0].citation)
+        self.assertEqual(self.inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
+
+    async def test_late_cached_passage_must_still_be_fresh_at_publication(self):
+        for expires in (False, True):
+            with self.subTest(expires=expires):
+                self.now_at = datetime(2026, 11, 19, tzinfo=timezone.utc)
+                self.pages[WEB_EN] = reading_page(JOIN)
+                await self.ask(CASES[6].question)
+                self.now_at += timedelta(hours=47, minutes=59)
+                self.pages[WEB_EN] = ReadingPage(503)
+                ready = asyncio.Event()
+                release = asyncio.Event()
+
+                class LateDocuments(TrtcDocuments):
+                    async def open_turn(self, messages):
+                        evidence = await super().open_turn(messages)
+                        ready.set()
+                        await release.wait()
+                        return evidence
+
+                documents = LateDocuments(self.index, fetch=self.pages.__getitem__, now=self.now)
+                inbox = Inbox(documents=documents, clock=self, wait_limit=0.03)
+                ticket, view = await self.ask(CASES[6].question, inbox)
+                await asyncio.wait_for(ready.wait(), 1)
+                self.assertEqual(view.replies, ())
+                self.assertEqual(inbox.get(ticket.id, self.person).pending.reason, "stopped-waiting")
+                if expires:
+                    self.now_at += timedelta(minutes=1)
+                release.set()
+                if not expires:
+                    async with asyncio.timeout(1):
+                        while not (view := inbox.open_customer(ticket.id, ticket.credential)).replies:
+                            await asyncio.sleep(0.005)
+                    self.assertEqual(view.replies[0].citation.quote, JOIN)
+                    self.assertIsNone(inbox.get(ticket.id, self.person).pending)
+                else:
+                    # Let the result reach the store before checking that the next round
+                    # can still be handled by support.
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(inbox.open_customer(ticket.id, ticket.credential).replies, ())
+                    self.assertEqual(inbox.get(ticket.id, self.person).pending.reason, "stopped-waiting")

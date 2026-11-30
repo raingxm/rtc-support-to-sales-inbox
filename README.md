@@ -36,6 +36,22 @@ RTC_SUPPORT_STAFF=Your Name=local-token
 
 Open the support entrance and sign in with that token. The customer entrance does not ask for it. Customers return through the ticket address, which contains an unguessable credential. A ticket number alone does not open the customer entrance.
 
+### Ask about TRTC as a customer
+
+Open [the customer entrance](http://127.0.0.1:3000/customer) and ask how to join a room with Web SDK v5. The page saves the question and opens its ticket while checking the official documentation. Open the cited reading page, then reload the ticket address and ask how to pass a string room ID. The same conversation contains both questions and replies.
+
+The pilot covers selected Web SDK v5 room entry steps, native authentication and errors, the App SDK 13.5 OHOS camera flashlight, and cloud recording modes. It answers in Chinese or English and quotes the page in its original language. If the question is outside the pilot or the evidence cannot be verified, support can reply on the same ticket. Customer document replies work without a model key. A configured model still provides internal triage.
+
+The API creates its local index on demand at `.rtc-docs/passages.sqlite3`. Set `RTC_TRTC_DOC_INDEX` to use a different location. Keep that file across restarts if the API should retain previously verified passages. When the official page is temporarily unavailable, the API can use a passage verified less than 48 hours ago. An observed 404, 410, or removal invalidates the cached passage.
+
+Refresh the curated index manually from the official reading pages. Repeat imports replace the passages for each page. A temporarily unavailable page retains its existing cache and the command reports the failed refresh.
+
+```powershell
+.venv/Scripts/python.exe -m api.trtc_documents
+```
+
+For the optional retrieval comparison, install `model2vec==0.11.0` in the development environment and run `python -m tests.evaluate_trtc_retrieval --index .rtc-docs/passages.sqlite3` against an imported index. The comparison uses a pinned multilingual model and the same six pilot questions and four cross-language rewrites for both rankings. The first run downloads the model. Run `test_customer_docs.py` to check final answers, citations, and support fallback independently of ranking.
+
 ## Walk through the three tickets
 
 1. Open **RTC-1042**. Check the original recording report and the evidence for a migration pilot. Select a solutions engineer and confirm the handoff. The support ticket remains open.
