@@ -82,7 +82,7 @@ DATABASE_URL=postgresql://rtc_inbox:local_password@127.0.0.1:5432/rtc_inbox
 
 Start FastAPI as above. It creates the two workbench tables and inserts the three samples if needed. The database user needs permission to create tables in the target schema. New tickets, original text, quote positions, and confirmed handoffs survive API restarts. Repeat confirmations return the owner who was first saved.
 
-With PostgreSQL, each API instance listens for committed support replies. An open customer ticket receives a same-origin SSE signal and reads the conversation through the existing ticket API. The Next.js rewrite forwards the stream. If you run another proxy in front of it, configure that proxy to forward events as they arrive. Keep a bounded graceful shutdown timeout on Uvicorn so open streams cannot hold up a restart. The customer page still polls for system replies and messages added from another tab.
+Open customer tickets use same-origin SSE to receive update signals for committed customer messages and published replies. The page reads the conversation through the existing ticket API and clears the documentation wait hint at the latest message's deadline. With PostgreSQL, each API instance listens for changes committed by any instance. The Next.js rewrite forwards the stream. If you run another proxy in front of it, configure that proxy to forward events as they arrive. Keep a bounded graceful shutdown timeout on Uvicorn so open streams cannot hold up a restart.
 
 ## Verify the workbench
 

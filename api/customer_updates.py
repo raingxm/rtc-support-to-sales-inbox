@@ -12,31 +12,32 @@ logger = logging.getLogger(__name__)
 
 
 class CustomerUpdates:
-    """One PostgreSQL listener per API instance, shared by its customer streams."""
+    """Relay customer updates from a PostgreSQL listener or the local ticket store."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str | None = None) -> None:
         self._database_url = database_url
         self._stopped = Event()
-        self._ready = False
+        self._ready = database_url is None
         self._subscribers: dict[str, set[asyncio.Queue[str]]] = {}
 
     def stop(self) -> None:
         self._stopped.set()
 
     async def listen(self) -> None:
-        await asyncio.to_thread(self._listen, asyncio.get_running_loop())
+        if self._database_url is not None:
+            await asyncio.to_thread(self._listen, self._database_url, asyncio.get_running_loop())
 
-    def _listen(self, loop: asyncio.AbstractEventLoop) -> None:
+    def _listen(self, database_url: str, loop: asyncio.AbstractEventLoop) -> None:
         while not self._stopped.is_set():
             try:
-                with connect(self._database_url, autocommit=True, connect_timeout=5) as connection:
+                with connect(database_url, autocommit=True, connect_timeout=5) as connection:
                     row = connection.execute("SELECT " + CHANNEL).fetchone()
                     assert row is not None
                     connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(row[0])))
                     loop.call_soon_threadsafe(self._listener_ready)
                     while not self._stopped.is_set():
                         for notice in connection.notifies(timeout=1, stop_after=1):
-                            loop.call_soon_threadsafe(self._updated, notice.payload)
+                            loop.call_soon_threadsafe(self.updated, notice.payload)
             except OperationalError:
                 loop.call_soon_threadsafe(self._listener_lost)
                 if not self._stopped.is_set():
@@ -54,7 +55,7 @@ class CustomerUpdates:
     def _listener_lost(self) -> None:
         self._ready = False
 
-    def _updated(self, ticket_id: str) -> None:
+    def updated(self, ticket_id: str) -> None:
         for subscriber in self._subscribers.get(ticket_id, ()):
             if subscriber.empty():
                 subscriber.put_nowait("updated")

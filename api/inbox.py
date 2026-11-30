@@ -3,6 +3,7 @@ import re
 import secrets
 from collections.abc import Callable, Collection
 from datetime import datetime, timezone
+from math import ceil
 from threading import Lock
 from typing import Annotated, Literal, NamedTuple, Protocol, Sequence, runtime_checkable
 
@@ -187,6 +188,7 @@ class CustomerView(BaseModel):
     messages: tuple[CustomerMessage, ...]
     replies: tuple[Reply, ...] = ()
     awaiting_reply: bool = False
+    reply_wait_ms: int | None = None
 
 
 class TicketContent(BaseModel):
@@ -229,6 +231,13 @@ class Ticket(TicketContent):
     confirmed_by: str | None = None
     withdrawn_by: str | None = None
     pending: Pending | None = None
+
+    def customer_view_changed(self, previous: "Ticket") -> bool:
+        return (
+            self.messages != previous.messages
+            or self.replies != previous.replies
+            or self.awaiting_reply != previous.awaiting_reply
+        )
 
     def assign_handoff(self, owner: Owner, confirmed_by: str) -> "Ticket":
         if not isinstance(self.triage, MixedTriage):
@@ -396,7 +405,7 @@ def _cannot_answer(messages: Sequence[CustomerMessage]) -> str:
     return "I can't answer this."
 
 
-def _provisional_title(body: str) -> str:
+def _title_from_message(body: str) -> str:
     line = next((line.strip() for line in body.splitlines() if line.strip()), "Ticket")
     return line[:80]
 
@@ -498,6 +507,13 @@ class _MemoryTicketStore:
     def __init__(self) -> None:
         self._tickets: dict[str, Ticket] = {}
         self._lock = Lock()
+        self.customer_updated: Callable[[str], None] | None = None
+
+    def _write_conversation(self, previous: Ticket, updated: Ticket) -> Ticket:
+        self._tickets[updated.id] = updated
+        if (notify := self.customer_updated) is not None and updated.customer_view_changed(previous):
+            notify(updated.id)
+        return updated
 
     def seed(self, samples: Sequence[Ticket]) -> None:
         with self._lock:
@@ -527,8 +543,7 @@ class _MemoryTicketStore:
             if latest is None:
                 raise TicketNotFound(ticket_id)
             updated = latest.with_customer_message(message, awaiting_reply=awaiting_reply)
-            self._tickets[ticket_id] = updated
-            return updated, latest.reply_draft
+            return self._write_conversation(latest, updated), latest.reply_draft
 
     def drop_last_message(self, saved: Ticket, prior_draft: str | None) -> Ticket:
         with self._lock:
@@ -536,8 +551,7 @@ class _MemoryTicketStore:
             if latest is None:
                 raise TicketNotFound(saved.id)
             updated = latest.without_rejected_message(saved, prior_draft)
-            self._tickets[updated.id] = updated
-            return updated
+            return self._write_conversation(latest, updated)
 
     def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str) -> Ticket:
         with self._lock:
@@ -567,8 +581,8 @@ class _MemoryTicketStore:
             if latest is None:
                 raise TicketNotFound(started.id)
             if latest.reply_revision == started.reply_revision:
-                latest = latest.model_copy(update={"pending_reason": STOPPED_WAITING, "awaiting_reply": False})
-                self._tickets[latest.id] = latest
+                updated = latest.model_copy(update={"pending_reason": STOPPED_WAITING, "awaiting_reply": False})
+                return self._write_conversation(latest, updated)
             return latest
 
     def land_analysis(
@@ -585,8 +599,7 @@ class _MemoryTicketStore:
             if latest is None:
                 raise TicketNotFound(started.id)
             updated = latest.with_analysis(started, triage, title, publication, late=late)
-            self._tickets[updated.id] = updated
-            return updated
+            return self._write_conversation(latest, updated)
 
     def add_reply(self, ticket_id: str, reply: Reply, expected_revision: int | None) -> Ticket:
         with self._lock:
@@ -594,8 +607,7 @@ class _MemoryTicketStore:
             if latest is None:
                 raise TicketNotFound(ticket_id)
             updated = latest.with_support_reply(reply, expected_revision)
-            self._tickets[ticket_id] = updated
-            return updated
+            return self._write_conversation(latest, updated)
 
     def hand_back(self, ticket_id: str, handed_back_by: str) -> Ticket:
         with self._lock:
@@ -817,7 +829,7 @@ class Inbox:
             raise AnalysisUnavailable
         messages = (CustomerMessage(body=letter.body, spoken_at=self._now()),)
         ticket = await asyncio.to_thread(self._store.append, TicketContent(
-            title=_provisional_title(letter.body),
+            title=_title_from_message(letter.body),
             customer=letter.customer,
             messages=messages,
             credential=secrets.token_urlsafe(32),
@@ -836,14 +848,18 @@ class Inbox:
         ticket = self._store.get(ticket_id)
         if ticket is None or not _same_credential(ticket.credential, credential):
             raise TicketNotFound(ticket_id)
-        ticket = self._present(ticket)
+        return self.customer_view(ticket)
+
+    def customer_view(self, ticket: Ticket) -> CustomerView:
+        wait_ms = ceil(self._remaining_wait(ticket) * 1000) if ticket.awaiting_reply else 0
         return CustomerView(
             id=ticket.id,
             customer=ticket.customer,
-            title=ticket.title,
+            title=_title_from_message(ticket.messages[0].body),
             messages=ticket.messages,
             replies=ticket.replies,
-            awaiting_reply=ticket.awaiting_reply,
+            awaiting_reply=wait_ms > 0,
+            reply_wait_ms=wait_ms or None,
         )
 
     async def append_customer_message(
@@ -872,6 +888,10 @@ class Inbox:
 
     def use_support_names(self, names: Collection[str]) -> None:
         self._support_names = frozenset(name.strip() for name in names if name.strip())
+
+    def use_local_customer_updates(self, notify: Callable[[str], None] | None) -> None:
+        if isinstance(self._store, _MemoryTicketStore):
+            self._store.customer_updated = notify
 
     def confirm_handoff(self, ticket_id: str, owner: Owner, *, person: SupportPerson | None = None) -> Ticket:
         person = _signed_in(person)

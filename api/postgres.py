@@ -102,13 +102,15 @@ class PostgresTicketStore:
             assert row is not None
             return _ticket(row)
 
-    def _write(self, connection: Connection, ticket: Ticket) -> Ticket:
+    def _write(self, connection: Connection, previous: Ticket, ticket: Ticket) -> Ticket:
         connection.execute(
             "UPDATE rtc_tickets SET content = %s WHERE id = %s",
             (Json(ticket.model_dump(mode="json", include=set(TicketContent.model_fields))), ticket.id),
         )
         stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket.id,)).fetchone()
         assert stored is not None
+        if ticket.customer_view_changed(previous):
+            connection.execute("SELECT pg_notify(" + CHANNEL + ", %s)", (ticket.id,))
         return _ticket(stored)
 
     def append_message(
@@ -123,7 +125,7 @@ class PostgresTicketStore:
                 raise TicketNotFound(ticket_id)
             latest = _ticket(row)
             updated = latest.with_customer_message(message, awaiting_reply=awaiting_reply)
-            return self._write(connection, updated), latest.reply_draft
+            return self._write(connection, latest, updated), latest.reply_draft
 
     def drop_last_message(self, saved: Ticket, prior_draft: str | None) -> Ticket:
         with self._connect() as connection:
@@ -135,7 +137,7 @@ class PostgresTicketStore:
                 raise TicketNotFound(saved.id)
             latest = _ticket(row)
             updated = latest.without_rejected_message(saved, prior_draft)
-            return latest if updated is latest else self._write(connection, updated)
+            return latest if updated is latest else self._write(connection, latest, updated)
 
     def delete(self, ticket_id: str) -> None:
         with self._connect() as connection:
@@ -159,7 +161,7 @@ class PostgresTicketStore:
                 raise TicketNotFound(started.id)
             latest = _ticket(row)
             updated = latest.with_analysis(started, triage, title, publication, late=late)
-            return latest if updated is latest else self._write(connection, updated)
+            return latest if updated is latest else self._write(connection, latest, updated)
 
     def mark_stopped_waiting(self, started: Ticket) -> Ticket:
         with self._connect() as connection:
@@ -172,7 +174,7 @@ class PostgresTicketStore:
             latest = _ticket(row)
             if latest.reply_revision != started.reply_revision:
                 return latest
-            return self._write(connection, latest.model_copy(update={
+            return self._write(connection, latest, latest.model_copy(update={
                 "pending_reason": STOPPED_WAITING, "awaiting_reply": False,
             }))
 
@@ -185,9 +187,7 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             latest = _ticket(row)
-            updated = self._write(connection, latest.with_support_reply(reply, expected_revision))
-            connection.execute("SELECT pg_notify(" + CHANNEL + ", %s)", (ticket_id,))
-            return updated
+            return self._write(connection, latest, latest.with_support_reply(reply, expected_revision))
 
     def hand_back(self, ticket_id: str, handed_back_by: str) -> Ticket:
         with self._connect() as connection:
@@ -198,7 +198,7 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             latest = _ticket(row)
-            return self._write(connection, latest.hand_back(handed_back_by))
+            return self._write(connection, latest, latest.hand_back(handed_back_by))
 
     def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str) -> Ticket:
         with self._connect() as connection:
