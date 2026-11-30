@@ -1,18 +1,24 @@
 import asyncio
+import json
 import os
+import socket
+from contextlib import asynccontextmanager, ExitStack
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection
 from threading import Barrier
 from unittest import IsolatedAsyncioTestCase, skipUnless
 from uuid import uuid4
 
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
+from uvicorn import Config, Server
 
 from api.inbox import (
     DocumentationPage, HandoffRejected, Inbox, Letter, Owner, QuoteRejected, ReplyContextChanged, SAMPLES, SupportPerson,
     TicketNotFound, _Draft,
 )
 from api.postgres import PostgresTicketStore
+from api.main import create_app
 
 
 _TEST_DATABASE_URL = os.getenv("RTC_TEST_DATABASE_URL")
@@ -47,6 +53,94 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
 
     def open_inbox(self) -> Inbox:
         return Inbox.open(SAMPLES, analyzer=FixedAnalyzer(), store=PostgresTicketStore(self.dsn))
+
+    @asynccontextmanager
+    async def serve(self):
+        app = create_app(self.open_inbox(), staff={"test-token": _SUPPORT}, database_url=self.dsn)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            server = Server(Config(app, log_config=None, timeout_graceful_shutdown=2))
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(5):
+                    while not server.started:
+                        if task.done():
+                            await task
+                            self.fail("API instance did not start")
+                        await asyncio.sleep(0.01)
+                yield listener.getsockname()[1]
+            finally:
+                server.should_exit = True
+                await task
+
+    async def test_committed_support_reply_notifies_only_its_ticket_across_api_instances(self):
+        self.open_inbox()
+        with connect(self.dsn) as connection:
+            connection.execute("""
+                CREATE FUNCTION reject_test_reply() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.content->'replies'->-1->>'body' = 'Rollback this reply' THEN
+                        RAISE EXCEPTION 'test rejects reply at commit';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$;
+                CREATE CONSTRAINT TRIGGER reject_test_reply
+                AFTER UPDATE ON rtc_tickets DEFERRABLE INITIALLY DEFERRED
+                FOR EACH ROW EXECUTE FUNCTION reject_test_reply();
+            """)
+        async with self.serve() as reader_port, self.serve() as writer_port:
+            await asyncio.to_thread(self.check_reply_notifications, reader_port, writer_port)
+
+    def check_reply_notifications(self, reader_port, writer_port):
+        with ExitStack() as connections:
+            def request(port, method, path, payload=None, *, support=False):
+                connection = HTTPConnection("127.0.0.1", port, timeout=5)
+                connections.callback(connection.close)
+                headers = {"Content-Type": "application/json"}
+                if support:
+                    headers["Authorization"] = "Bearer test-token"
+                connection.request(method, path, json.dumps(payload) if payload else None, headers)
+                response = connection.getresponse()
+                connections.callback(response.close)
+                return connection, response
+
+            def open_ticket(name):
+                _, response = request(reader_port, "POST", "/customer-tickets", {"customer": name, "body": _PILOT})
+                self.assertEqual(response.status, 201)
+                return json.load(response)
+
+            def event(response):
+                return response.readline() + response.readline() + response.readline()
+
+            target, other = open_ticket("Target"), open_ticket("Other")
+            target_path = f"/customer-tickets/{target['id']}/{target['credential']}"
+            other_path = f"/customer-tickets/{other['id']}/{other['credential']}"
+            other_credential_path = f"/customer-tickets/{target['id']}/{other['credential']}"
+            self.assertEqual(request(reader_port, "GET", f"{other_credential_path}/events")[1].status, 404)
+            target_connection, target_events = request(reader_port, "GET", f"{target_path}/events")
+            other_connection, other_events = request(reader_port, "GET", f"{other_path}/events")
+            for response in (target_events, other_events):
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+                self.assertEqual(event(response), b"event: ready\ndata: {}\n\n")
+
+            reply_path = f"/tickets/{target['id']}/replies"
+            _, sent = request(writer_port, "POST", reply_path, {"body": "Here is a committed reply"}, support=True)
+            self.assertEqual(sent.status, 200)
+            self.assertEqual(event(target_events), b"event: updated\ndata: {}\n\n")
+            rejected = request(writer_port, "POST", reply_path, {"body": "Rollback this reply"}, support=True)[1]
+            self.assertEqual(rejected.status, 500)
+            _, read = request(reader_port, "GET", target_path)
+            self.assertEqual(read.status, 200)
+            self.assertEqual(
+                [(reply["body"], reply["author"]) for reply in json.load(read)["replies"]],
+                [("Here is a committed reply", _SUPPORT.name)],
+            )
+            for connection, response in ((other_connection, other_events), (target_connection, target_events)):
+                connection.sock.settimeout(0.5)
+                with self.assertRaises(TimeoutError):
+                    response.readline()
 
     async def test_reopening_keeps_the_ticket_and_first_handoff(self) -> None:
         inbox = self.open_inbox()

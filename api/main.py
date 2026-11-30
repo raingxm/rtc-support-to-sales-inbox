@@ -7,9 +7,10 @@ from typing import Annotated
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from api.customer_updates import CustomerUpdates
 from api.inbox import (
     AnalysisFailed,
     AnalysisUnavailable,
@@ -83,9 +84,10 @@ def _person_for(staff: dict[str, SupportPerson], token: str) -> SupportPerson | 
     return match
 
 
-def _configured_inbox() -> Inbox:
+def _configured_inbox(database_url: str | None = None) -> Inbox:
     load_local_env()
-    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url is None:
+        database_url = os.getenv("DATABASE_URL", "").strip()
     store = PostgresTicketStore(database_url) if database_url else None
     return Inbox.open(SAMPLES, analyzer=configured_analyzer(), store=store, documents=configured_documents())
 
@@ -111,6 +113,13 @@ def _entrance(view: CustomerView, credential: str) -> CustomerEntrance:
     return CustomerEntrance(credential=credential, **view.model_dump())
 
 
+def _open_customer(inbox: Inbox, ticket_id: str, credential: str) -> CustomerView:
+    try:
+        return inbox.open_customer(ticket_id, credential)
+    except TicketNotFound:
+        raise HTTPException(status_code=404, detail="Ticket not found.") from None
+
+
 def _entrance_from_ticket(ticket: Ticket) -> CustomerEntrance:
     return CustomerEntrance(
         id=ticket.id,
@@ -127,6 +136,7 @@ def create_app(
     inbox: Inbox | None = None,
     *,
     staff: dict[str, SupportPerson] | None = None,
+    database_url: str | None = None,
 ) -> FastAPI:
     load_local_env()
     configured_staff = load_staff() if staff is None else staff
@@ -134,10 +144,21 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.staff = configured_staff
-        opened = inbox if inbox is not None else await asyncio.to_thread(_configured_inbox)
+        dsn = database_url
+        if dsn is None and inbox is None:
+            dsn = os.getenv("DATABASE_URL", "").strip()
+        opened = inbox if inbox is not None else await asyncio.to_thread(_configured_inbox, dsn)
         opened.use_support_names(person.name for person in configured_staff.values())
         app.state.inbox = opened
-        yield
+        updates = CustomerUpdates(dsn) if dsn else None
+        app.state.customer_updates = updates
+        listener = asyncio.create_task(updates.listen()) if updates is not None else None
+        try:
+            yield
+        finally:
+            if updates is not None and listener is not None:
+                updates.stop()
+                await listener
 
     app = FastAPI(title="RTC Support-to-Sales Inbox", lifespan=lifespan)
 
@@ -250,10 +271,24 @@ def create_app(
         credential: str,
         active_inbox: InboxDependency,
     ) -> CustomerEntrance:
-        try:
-            return _entrance(active_inbox.open_customer(ticket_id, credential), credential)
-        except TicketNotFound:
-            raise HTTPException(status_code=404, detail="Ticket not found.") from None
+        return _entrance(_open_customer(active_inbox, ticket_id, credential), credential)
+
+    @app.get("/customer-tickets/{ticket_id}/{credential}/events")
+    def customer_ticket_events(
+        ticket_id: str,
+        credential: str,
+        request: Request,
+        active_inbox: InboxDependency,
+    ) -> Response:
+        _open_customer(active_inbox, ticket_id, credential)
+        updates: CustomerUpdates | None = request.app.state.customer_updates
+        if updates is None:
+            return Response(status_code=204)
+        return StreamingResponse(
+            updates.events(ticket_id),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/customer-tickets/{ticket_id}/{credential}/messages")
     async def append_customer_message(

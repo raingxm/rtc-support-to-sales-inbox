@@ -15,7 +15,7 @@ npm.cmd ci
 Start FastAPI in one terminal.
 
 ```powershell
-.venv/Scripts/python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+.venv/Scripts/python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 5
 ```
 
 Start Next.js in a second terminal.
@@ -82,8 +82,12 @@ DATABASE_URL=postgresql://rtc_inbox:local_password@127.0.0.1:5432/rtc_inbox
 
 Start FastAPI as above. It creates the two workbench tables and inserts the three samples if needed. The database user needs permission to create tables in the target schema. New tickets, original text, quote positions, and confirmed handoffs survive API restarts. Repeat confirmations return the owner who was first saved.
 
+With PostgreSQL, each API instance listens for committed support replies. An open customer ticket receives a same-origin SSE signal and reads the conversation through the existing ticket API. The Next.js rewrite forwards the stream. If you run another proxy in front of it, configure that proxy to forward events as they arrive. Keep a bounded graceful shutdown timeout on Uvicorn so open streams cannot hold up a restart. The customer page still polls for system replies and messages added from another tab.
+
 ## Verify the workbench
 
 With Chrome installed, run `npm run verify` from the repository root. Playwright starts a fresh API and workbench on ports 8100 and 3100. It tests the three samples, handoff, and new-letter analysis with a fixed model response. Run `npm run build` to check the production build.
 
 To run the PostgreSQL integration tests, set `RTC_TEST_DATABASE_URL` to a development database whose user can create schemas. The tests create and remove an isolated schema. Run `python -m unittest discover -s tests -p "test_*.py"` with the project virtual environment active.
+
+To exercise the same-origin event stream in Chrome against two API instances, set `RTC_PLAYWRIGHT_DATABASE_URL` to an empty disposable PostgreSQL database and run `npm run verify`. Playwright starts the second API on port 8101. The API fixtures create tables and leave their test rows in that database.

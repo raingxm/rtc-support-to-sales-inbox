@@ -3,6 +3,7 @@ from collections.abc import Callable, Sequence
 from psycopg import Connection, IsolationLevel, connect
 from psycopg.types.json import Json
 
+from api.customer_updates import CHANNEL
 from api.inbox import (
     STOPPED_WAITING, CustomerMessage, Owner, PendingReason, Reply, Ticket, TicketContent, TicketNotFound,
     Triage,
@@ -184,7 +185,9 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             latest = _ticket(row)
-            return self._write(connection, latest.with_support_reply(reply, expected_revision))
+            updated = self._write(connection, latest.with_support_reply(reply, expected_revision))
+            connection.execute("SELECT pg_notify(" + CHANNEL + ", %s)", (ticket_id,))
+            return updated
 
     def hand_back(self, ticket_id: str, handed_back_by: str) -> Ticket:
         with self._connect() as connection:
