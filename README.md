@@ -66,6 +66,24 @@ Refresh the curated index manually from the official reading pages. Repeat impor
 
 Run `python -m tests.evaluate_document_search --index .rtc-docs/passages.sqlite3` after importing the Web corpus. The baseline checks the five existing questions and six new questions adapted from official Web FAQs and guides. FAQ cases report the exact evidence rank in the first 12 results, and distinguish missing documents, missing text, version exclusions and ranking misses. The offscreen-video case also checks that 5.4.0 instructions cannot reach a 5.3.x query. Add `--live-answers` with a configured key to print actual answers, citations, abstentions, and timing for review. Run `test_customer_docs.py` for output validation and support fallback.
 
+### Verify PostgreSQL document search with UserSig
+
+In an isolated development database, set `DATABASE_URL`, `RTC_TRTC_RAG=1`, and `RTC_TRTC_DOC_BACKEND=postgres` in `.env`. Set `OPENAI_API_KEY` and the model to try a generated reply in the browser. Run the importer from the repository root in WSL Ubuntu or Linux.
+
+```bash
+.venv/bin/python -m api.trtc_documents
+```
+
+The importer creates the PostgreSQL document tables and loads the approved UserSig and Web Demo pages in Chinese and English. Run it again to refresh the same pages. The searchable pilot uses PostgreSQL full-text candidates, BM25 reranking, and PostgreSQL citation verification. The predefined document replies continue to use their existing storage during this pilot.
+
+Start the API and web app. Paste the original UserSig question from the [answer comparison](docs/agents/trtc-answer-comparison.md) into the customer entrance. Check that the reply explains the Demo, local debugging, and production signing, with official excerpts visible in both entrances. To verify the workflow without a model key, set `RTC_TEST_DATABASE_URL` to a development database whose role can create isolated schemas, then run:
+
+```bash
+.venv/bin/python -m unittest tests.test_postgres.PostgresInboxTest.test_customer_and_support_see_usersig_evidence_imported_into_postgres
+```
+
+The test uses real PostgreSQL, controlled official pages, and a fixed model response. It checks that a quote removed before publication sends the original ticket to support.
+
 ## Walk through the three tickets
 
 1. Open **RTC-1042**. Check the original recording report and the evidence for a migration pilot. Select a solutions engineer and confirm the handoff. The support ticket remains open.

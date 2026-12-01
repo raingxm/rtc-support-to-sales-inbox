@@ -32,7 +32,7 @@ class SectionVersion:
         return self.url == url and self.heading in section.split(_HEADING_SEPARATOR)
 
 
-def web_corpus() -> tuple[tuple[str, ...], tuple[SectionVersion, ...]]:
+def web_corpus(*, postgres: bool = False) -> tuple[tuple[str, ...], tuple[SectionVersion, ...]]:
     with Path(__file__).with_name("trtc_web_sources.json").open(encoding="utf-8") as source:
         manifest = json.load(source)
     urls = tuple(manifest["pages"])
@@ -46,6 +46,11 @@ def web_corpus() -> tuple[tuple[str, ...], tuple[SectionVersion, ...]]:
             raise ValueError("Section versions must name an approved page, heading and three-part SDK version.")
         major, minor, patch = map(int, match.groups())
         versions.append(SectionVersion(item["url"], item["heading"], (major, minor, patch)))
+    if postgres:
+        pilot = tuple(manifest["postgres_pilot_pages"])
+        if not set(pilot) <= set(urls):
+            raise ValueError("The PostgreSQL pilot must use approved official reading pages.")
+        return pilot, tuple(rule for rule in versions if rule.url in pilot)
     return urls, tuple(versions)
 
 
@@ -70,7 +75,7 @@ _COMMON = frozenset("a an and are can do for how i in is it my of on or the to u
 _CHUNK_SIZE = 1400
 
 
-def _terms(text: str) -> list[str]:
+def document_terms(text: str) -> list[str]:
     words = []
     for token in _TERMS.findall(text.casefold()):
         if token[0] >= "\u3400":
@@ -80,6 +85,14 @@ def _terms(text: str) -> list[str]:
         elif len(token) > 1 and token not in _COMMON:
             words.append(token)
     return words
+
+
+def heading_terms(section: str) -> list[str]:
+    return document_terms(section.rsplit(_HEADING_SEPARATOR, 1)[-1])
+
+
+def query_terms(text: str) -> list[str]:
+    return list(dict.fromkeys(document_terms(text)))[:48]
 
 
 @dataclass(frozen=True)
@@ -105,7 +118,22 @@ def replace_page(
 ) -> None:
     connection.execute("DELETE FROM document_terms WHERE rowid IN (SELECT id FROM document_passages WHERE url = ?)", (url,))
     connection.execute("DELETE FROM document_passages WHERE url = ?", (url,))
-    language = "zh" if "/zh/" in url or urlsplit(url).hostname == "cloud.tencent.com" else "en"
+    language = document_language(url)
+    for heading, quote in chunk_sections(sections):
+        row = connection.execute(
+            "INSERT INTO document_passages (url, quote, checked_at, language, section) VALUES (?, ?, ?, ?, ?)",
+            (url, quote, checked_at, language, heading),
+        )
+        connection.execute("INSERT INTO document_terms (rowid, headings, terms) VALUES (?, ?, ?)", (
+            row.lastrowid, " ".join(heading_terms(heading)), " ".join(document_terms(quote)),
+        ))
+
+
+def document_language(url: str) -> str:
+    return "zh" if "/zh/" in url or urlsplit(url).hostname == "cloud.tencent.com" else "en"
+
+
+def chunk_sections(sections: Sequence[tuple[str, list[str]]]) -> list[tuple[str, str]]:
     rows = []
     for heading, lines in sections:
         current = []
@@ -119,16 +147,7 @@ def replace_page(
             size += len(line) + 1
         if current:
             rows.append((heading, "\n".join(current)))
-    for heading, quote in rows:
-        if len(quote) > _CHUNK_SIZE * 2:
-            continue
-        row = connection.execute(
-            "INSERT INTO document_passages (url, quote, checked_at, language, section) VALUES (?, ?, ?, ?, ?)",
-            (url, quote, checked_at, language, heading),
-        )
-        connection.execute("INSERT INTO document_terms (rowid, headings, terms) VALUES (?, ?, ?)", (
-            row.lastrowid, " ".join(_terms(heading.rsplit(_HEADING_SEPARATOR, 1)[-1])), " ".join(_terms(quote)),
-        ))
+    return [(heading, quote) for heading, quote in rows if len(quote) <= _CHUNK_SIZE * 2]
 
 
 def search(
@@ -136,35 +155,40 @@ def search(
     sources: Sequence[str], version: SdkVersion | None = None, section_versions: Sequence[SectionVersion] = (),
     limit: int = 12,
 ) -> list[SearchExcerpt]:
-    terms = list(dict.fromkeys(_terms(latest)))[:48]
+    terms = query_terms(latest)
     if not terms or not sources:
         return []
-    context = list(dict.fromkeys(_terms(previous)))[:24]
     expression = " OR ".join(f'"{term}"' for term in terms)
     placeholders = ", ".join("?" for _ in sources)
     rows = connection.execute(f"""
-        SELECT url, quote, section, language, bm25(document_terms, 2, 1)
+        SELECT url, quote, section, language, -bm25(document_terms, 2, 1)
         FROM document_terms JOIN document_passages ON document_passages.id = document_terms.rowid
         WHERE document_terms MATCH ? AND url IN ({placeholders}) AND {_SECTION_ELIGIBLE}
-        ORDER BY 5, url, id LIMIT ?
+        ORDER BY 5 DESC, url, id LIMIT ?
     """, (expression, *sources, _excluded_sections(version, section_versions), limit * 8)).fetchall()
-    context = set(context)
+    return rank_excerpts(rows, latest, previous, language, limit)
+
+
+def rank_excerpts(
+    rows: list[tuple[str, str, str, str, float]], latest: str, previous: str, language: str, limit: int,
+) -> list[SearchExcerpt]:
+    context = set(list(dict.fromkeys(document_terms(previous)))[:24])
     identifiers = {term.casefold() for term in _IDENTIFIER.findall(latest)}
 
     def ranking(row: tuple[str, str, str, str, float]) -> float:
-        words = _terms(f"{row[2]} {row[1]}")
+        words = document_terms(f"{row[2]} {row[1]}")
         return row[4] * (1.2 if row[3] == language else 1) * (
             1 + min(0.2, len(context.intersection(words)) * 0.02)
         )
 
-    rows.sort(key=ranking)
+    rows.sort(key=ranking, reverse=True)
     if not rows:
         return []
     # Let several strong matches identify the page to expand. A mention of the
     # demo can rank its landing guide first even when the question spans auth sections.
     selected = rows[:limit - limit // 2]
     leading = rows[:8]
-    anchored = [row for row in leading if identifiers.intersection(_terms(f"{row[2]} {row[1]}"))]
+    anchored = [row for row in leading if identifiers.intersection(document_terms(f"{row[2]} {row[1]}"))]
     page, _ = Counter(row[0] for row in anchored or leading).most_common(1)[0]
     headings = {row[2] for row in selected if row[0] == page}
     for row in rows[len(selected):]:
