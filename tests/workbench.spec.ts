@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Request, type Route } from "@playwright/test";
 
 const supportHeaders = { Authorization: "Bearer playwright-support-token" };
 
@@ -285,6 +285,32 @@ async function openTicketWithInitialReply(request: APIRequestContext, customer: 
   }).toBe("I can't answer this.");
   return { id, ticketPath, address: "/customer/" + id + "/" + credential };
 }
+
+test("an idle customer ticket does not periodically read the conversation", async ({ page, request }) => {
+  const { ticketPath, address } = await openTicketWithInitialReply(request, "Idle Ticket", "Can you check our setup?");
+  const now = new Date();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(new Date(now.getTime() + 1000));
+
+  const isTicketRead = (request: Request) =>
+    new URL(request.url()).pathname === ticketPath && request.method() === "GET";
+  let reads = 0;
+  let completedReads = 0;
+  page.on("request", (request) => {
+    if (isTicketRead(request)) reads += 1;
+  });
+  page.on("requestfinished", (request) => {
+    if (isTicketRead(request)) completedReads += 1;
+  });
+
+  await page.goto(address);
+  await expect(page.locator(".message.desk p")).toHaveText("I can't answer this.");
+  await expect.poll(() => completedReads).toBe(2); // Initial read and subscription-ready read.
+
+  // Cross several former polling intervals without reaching the SSE silence timeout.
+  await page.clock.runFor(30_000);
+  expect(reads).toBe(2);
+});
 
 test("customer reconnects and reads replies sent during a browser disconnect in order", async ({ page, request }) => {
   const question = "Can you check our reconnect setup?";
