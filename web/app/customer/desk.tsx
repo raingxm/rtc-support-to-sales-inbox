@@ -169,6 +169,10 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
   const [body, setBody] = useState("");
   const [submission, setSubmission] = useState<Submission>({ status: "idle" });
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [connection, setConnection] = useState<"connecting" | "ready" | "unavailable">("connecting");
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const refreshConversation = useRef<(() => void) | null>(null);
   const [expiredDeadline, setExpiredDeadline] = useState<number | null>(null);
   const messageField = useRef<HTMLTextAreaElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -201,40 +205,53 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
     if (view.status !== "ready") return;
     const controller = new AbortController();
     let refreshing = false;
-    let refreshAgain = false;
+    let queuedRead: { retry: boolean } | undefined;
     let retryTimer: number | undefined;
 
-    async function refresh(allowRetry: boolean) {
-      if (controller.signal.aborted) return;
+    async function refresh(retry: boolean) {
       window.clearTimeout(retryTimer);
-      if (refreshing) {
-        refreshAgain = true;
-        return;
-      }
+      queuedRead = { retry: retry || queuedRead?.retry === true };
+      if (refreshing) return;
+
       refreshing = true;
-      do {
-        refreshAgain = false;
+      while (queuedRead && !controller.signal.aborted) {
+        const read = queuedRead;
+        queuedRead = undefined;
         try {
           const ticket = await readWithTimeout(controller.signal, (signal) => fetchCustomerTicket(ticketId, credential, signal));
-          if (!controller.signal.aborted && ticket) {
-            setView((current) => {
-              if (current.status !== "ready" || olderThan(current.ticket, ticket) || sameConversation(current.ticket, ticket)) {
-                return current;
-              }
-              return { status: "ready", ticket };
-            });
-          }
+          if (controller.signal.aborted) return;
+          if (!ticket) throw new Error("Ticket unavailable");
+          setRefreshFailed(false);
+          setView((current) => {
+            if (current.status !== "ready" || olderThan(current.ticket, ticket) || sameConversation(current.ticket, ticket)) {
+              return current;
+            }
+            return { status: "ready", ticket };
+          });
         } catch {
-          if (allowRetry && !refreshAgain && !controller.signal.aborted) {
+          if (controller.signal.aborted) return;
+          if (queuedRead) continue;
+          if (read.retry) {
             retryTimer = window.setTimeout(() => void refresh(false), 1000);
+          } else {
+            setRefreshFailed(true);
           }
         }
-      } while (refreshAgain && !controller.signal.aborted);
+      }
       refreshing = false;
+      setManualRefreshing(false);
     }
 
-    const unsubscribe = subscribeToCustomerTicket(ticketId, credential, () => void refresh(true));
+    refreshConversation.current = () => {
+      setManualRefreshing(true);
+      void refresh(false);
+    };
+    const unsubscribe = subscribeToCustomerTicket(ticketId, credential, (event) => {
+      if (event !== "updated") setConnection(event);
+      if (event !== "unavailable") void refresh(true);
+    });
     return () => {
+      refreshConversation.current = null;
       unsubscribe();
       controller.abort();
       window.clearTimeout(retryTimer);
@@ -336,6 +353,19 @@ export function CustomerTicket({ ticketId, credential }: { ticketId: string; cre
       {ticket && (
         <form className="customer-dock" onSubmit={send} noValidate aria-busy={pending}>
           <div className="customer-measure">
+            <div className="customer-refresh">
+              <div className="customer-status" role="status">
+                {connection === "unavailable" && <span>Live updates are disconnected.</span>}
+                {connection === "connecting" && <span>Connecting to live updates…</span>}
+                {manualRefreshing ? <span>Refreshing conversation…</span>
+                  : refreshFailed && <span>Could not refresh the conversation.</span>}
+              </div>
+              {(connection !== "ready" || refreshFailed || manualRefreshing) && (
+                <button className="action" type="button" aria-disabled={manualRefreshing} onClick={() => {
+                  if (!manualRefreshing) refreshConversation.current?.();
+                }}>Refresh conversation</button>
+              )}
+            </div>
             <div className="customer-compose">
               <label className="visually-hidden" htmlFor="follow-up">Add a message</label>
               <textarea

@@ -46,14 +46,19 @@ class CustomerUpdates:
 
     def _listener_ready(self) -> None:
         self._ready = True
+        self._broadcast_status("ready")
+
+    def _listener_lost(self) -> None:
+        if self._ready:
+            self._ready = False
+            self._broadcast_status("unavailable")
+
+    def _broadcast_status(self, signal: str) -> None:
         for subscribers in self._subscribers.values():
             for subscriber in subscribers:
                 if not subscriber.empty():
                     subscriber.get_nowait()
-                subscriber.put_nowait("ready")
-
-    def _listener_lost(self) -> None:
-        self._ready = False
+                subscriber.put_nowait(signal)
 
     def updated(self, ticket_id: str) -> None:
         for subscriber in self._subscribers.get(ticket_id, ()):
@@ -64,16 +69,14 @@ class CustomerUpdates:
         subscriber: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
         subscribers = self._subscribers.setdefault(ticket_id, set())
         subscribers.add(subscriber)
-        if self._ready:
-            subscriber.put_nowait("ready")
+        subscriber.put_nowait("ready" if self._ready else "unavailable")
         try:
             while True:
                 try:
                     signal = await asyncio.wait_for(subscriber.get(), timeout=15)
                 except TimeoutError:
-                    yield ": keepalive\n\n"
-                else:
-                    yield f"event: {signal}\ndata: {{}}\n\n"
+                    signal = "heartbeat"
+                yield f"event: {signal}\ndata: {{}}\n\n"
         finally:
             subscribers.remove(subscriber)
             if not subscribers:
