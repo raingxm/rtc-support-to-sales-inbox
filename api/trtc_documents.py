@@ -17,9 +17,12 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from psycopg import Error as PostgresError
+
 from api.document_search import SearchExcerpt, SdkVersion, SectionVersion, create_index, replace_page, search, verified_at, web_corpus
 from api.inbox import AnalysisFailed, Citation, Clarification, DocumentationPage
 from api.model_analyzer import DocumentAnswer
+from api.postgres_documents import PostgresDocumentIndex
 from api.trtc_topics import PASSAGES, candidates, clarification, is_chinese, web_corpus_applies, web_sdk_version, web_version_reply
 
 
@@ -147,6 +150,7 @@ class TrtcDocuments:
         sources: Sequence[str] = (),
         section_versions: Sequence[SectionVersion] = (),
         answer: Callable[[Sequence[str], Sequence[SearchExcerpt]], DocumentAnswer] | None = None,
+        postgres: PostgresDocumentIndex | None = None,
     ) -> None:
         self._index = index
         self._fetch = fetch
@@ -154,6 +158,7 @@ class TrtcDocuments:
         self._sources = tuple(dict.fromkeys(sources))
         self._section_versions = tuple(section_versions)
         self._answer = answer
+        self._postgres = postgres
 
     def _connect(self) -> sqlite3.Connection:
         self._index.parent.mkdir(parents=True, exist_ok=True)
@@ -168,7 +173,7 @@ class TrtcDocuments:
                     PRIMARY KEY (key, url)
                 )
             """)
-            if self._sources:
+            if self._sources and self._postgres is None:
                 create_index(connection)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS reading_checks (
@@ -192,18 +197,14 @@ class TrtcDocuments:
                 ON CONFLICT (url) DO UPDATE SET started = started + 1
                 RETURNING started
             """, (url,)).fetchone()
-        page = self._fetch(url)
-        if page.status not in {200, 404, 410}:
-            return page.status
-        parser = _ReadingText()
-        if page.status == 200:
-            parser.feed(page.html)
-        sections = parser.sections() if url in self._sources else []
-        scope_changed = page.status == 200 and any(
-            rule.url == url and not any(rule.covers(url, heading) for heading, _ in sections)
-            for rule in self._section_versions
-        )
-        status = 502 if scope_changed else page.status
+        status, parser = self._open_reading_text(url)
+        if parser is None:
+            return status
+        indexed_here = self._postgres is None and url in self._sources
+        sections = parser.sections() if indexed_here else []
+        scope_changed = status == 200 and indexed_here and self._scope_changed(url, sections)
+        if scope_changed:
+            status = 502
         lines = parser.lines()
         quotes = {
             passage.key: quote for passage in PASSAGES
@@ -223,15 +224,46 @@ class TrtcDocuments:
                 (key, url, quote, checked_at) for key, quote in quotes.items()
                 if importing or previous.get(key, quote) == quote
             ))
-            if url in self._sources:
+            if indexed_here:
                 # A changed heading invalidates our mapping and the previously indexed evidence.
                 replace_page(connection, url, [] if scope_changed else sections, checked_at)
         return status
 
+    def _open_reading_text(self, url: str) -> tuple[int, _ReadingText | None]:
+        page = self._fetch(url)
+        if page.status not in {200, 404, 410}:
+            return page.status, None
+        parser = _ReadingText()
+        if page.status == 200:
+            parser.feed(page.html)
+        return page.status, parser
+
+    def _scope_changed(self, url: str, sections: Sequence[tuple[str, list[str]]]) -> bool:
+        return any(
+            rule.url == url and not any(rule.covers(url, heading) for heading, _ in sections)
+            for rule in self._section_versions
+        )
+
+    def _read_search_page(self, url: str) -> int:
+        if self._postgres is None:
+            with closing(self._connect()) as connection:
+                return self._read(connection, url)
+        check = self._postgres.begin_check(url)
+        status, parser = self._open_reading_text(url)
+        if parser is None:
+            return status
+        sections = parser.sections()
+        scope_changed = status == 200 and self._scope_changed(url, sections)
+        self._postgres.replace_page(url, check, [] if scope_changed else sections, self._now())
+        return 502 if scope_changed else status
+
     def _lookup(self, messages: Sequence[str]) -> DocumentationPage | Clarification | None:
+        trial_candidates = candidates(messages)
+        if not trial_candidates:
+            return self._retrieve(messages)
         chinese = is_chinese(messages[-1])
         with closing(self._connect()) as connection:
-            for passage, url in candidates(messages):
+            for passage, url in trial_candidates:
                 status = self._read(connection, url)
                 if status not in {200, 408, 429} and not 500 <= status < 600:
                     continue
@@ -258,19 +290,15 @@ class TrtcDocuments:
         query = history[query_index]
         language = "zh" if is_chinese(query) else "en"
         previous = " ".join(history[:query_index])
-        with closing(self._connect()) as connection:
-            if version is None and self._section_versions:
-                leading = search(connection, query, previous, language, sources=self._sources, limit=1)
-                if leading and any(rule.covers(leading[0].url, leading[0].section) for rule in self._section_versions):
-                    return Clarification(
-                        "这个功能取决于 TRTC Web SDK 的版本。请提供完整的 SDK 版本号。"
-                        if language == "zh" else
-                        "This feature depends on the TRTC Web SDK version. What is your full SDK version?"
-                    )
-            excerpts = search(
-                connection, query, previous, language,
-                sources=self._sources, version=version, section_versions=self._section_versions,
-            )
+        if version is None and self._section_versions:
+            leading = self._search(query, previous, language, version, restrict_versions=False, limit=1)
+            if leading and any(rule.covers(leading[0].url, leading[0].section) for rule in self._section_versions):
+                return Clarification(
+                    "这个功能取决于 TRTC Web SDK 的版本。请提供完整的 SDK 版本号。"
+                    if language == "zh" else
+                    "This feature depends on the TRTC Web SDK version. What is your full SDK version?"
+                )
+        excerpts = self._search(query, previous, language, version)
         if not excerpts:
             return None
         answer = self._answer(history, excerpts)
@@ -289,12 +317,8 @@ class TrtcDocuments:
             if citation not in citations:
                 citations.append(citation)
 
-        def verify(url: str) -> int:
-            with closing(self._connect()) as connection:
-                return self._read(connection, url)
-
         with ThreadPoolExecutor(max_workers=4) as executor:
-            statuses = list(executor.map(verify, dict.fromkeys(citation.url for citation in citations)))
+            statuses = list(executor.map(self._read_search_page, dict.fromkeys(citation.url for citation in citations)))
         if any(status not in {200, 408, 429} and not 500 <= status < 600 for status in statuses):
             return None
         first, *rest = citations
@@ -303,18 +327,37 @@ class TrtcDocuments:
         )
         return result if self.can_publish(result, self._now()) else None
 
+    def _search(
+        self, query: str, previous: str, language: str, version: SdkVersion | None,
+        *, restrict_versions: bool = True, limit: int = 12,
+    ) -> list[SearchExcerpt]:
+        if self._postgres is not None:
+            return self._postgres.search(
+                query, previous, language, version=version, restrict_versions=restrict_versions, limit=limit,
+            )
+        with closing(self._connect()) as connection:
+            return search(
+                connection, query, previous, language, sources=self._sources, version=version,
+                section_versions=self._section_versions if restrict_versions else (), limit=limit,
+            )
+
     async def open_turn(self, messages: Sequence[str]) -> DocumentationPage | Clarification | None:
         if question := clarification(messages):
             return Clarification(question)
         try:
             return await asyncio.to_thread(self._lookup, messages)
-        except (AnalysisFailed, OSError, sqlite3.Error, ValueError):
+        except (AnalysisFailed, OSError, PostgresError, sqlite3.Error, ValueError):
             return None
 
     def can_publish(self, page: DocumentationPage, now: datetime) -> bool:
         if not isinstance(page, (VerifiedPassage, RetrievedPage)):
             return False
         try:
+            if isinstance(page, RetrievedPage) and self._postgres is not None:
+                return self._postgres.verifies(
+                    [(page.url, page.quote), *((citation.url, citation.quote) for citation in page.additional_citations)],
+                    page.sdk_version, now - CACHE_LIFETIME,
+                )
             with closing(self._connect()) as connection:
                 if isinstance(page, RetrievedPage):
                     for citation in (Citation(url=page.url, quote=page.quote), *page.additional_citations):
@@ -331,10 +374,20 @@ class TrtcDocuments:
                     (page.passage_key, page.url, page.quote),
                 ).fetchone()
             return saved is not None and now < datetime.fromisoformat(saved[0]) + CACHE_LIFETIME
-        except (OSError, sqlite3.Error, ValueError):
+        except (OSError, PostgresError, sqlite3.Error, ValueError):
             return False
 
     def reimport(self) -> int:
+        if self._postgres is not None:
+            self._postgres.initialize()
+            failures = []
+            for url in self._sources:
+                status = self._read_search_page(url)
+                if status not in {200, 404, 410}:
+                    failures.append(f"{url} (HTTP {status})")
+            if failures:
+                raise ValueError("Could not refresh: " + ", ".join(failures))
+            return self._postgres.count()
         urls = dict.fromkeys([*(url for passage in PASSAGES for url in passage.urls), *sorted(self._sources)])
         failures = []
         with closing(self._connect()) as connection:
@@ -350,15 +403,34 @@ class TrtcDocuments:
 
 def configured_documents(
     answer: Callable[[Sequence[str], Sequence[SearchExcerpt]], DocumentAnswer] | None = None,
+    *, database_url: str = "", fetch: Callable[[str], ReadingPage] = fetch_reading_page,
 ) -> TrtcDocuments:
     value = os.getenv("RTC_TRTC_DOC_INDEX", "").strip()
     enabled = os.getenv("RTC_TRTC_RAG", "").strip() == "1"
-    sources, section_versions = web_corpus() if enabled else ((), ())
+    backend = _document_backend()
+    sources, section_versions = web_corpus(postgres=backend == "postgres") if enabled else ((), ())
     return TrtcDocuments(
         Path(value).expanduser() if value else DEFAULT_INDEX,
+        fetch=fetch,
         sources=sources, section_versions=section_versions,
         answer=answer if enabled else None,
+        postgres=_postgres_index(database_url, sources, section_versions) if enabled and backend == "postgres" else None,
     )
+
+
+def _document_backend() -> str:
+    backend = os.getenv("RTC_TRTC_DOC_BACKEND", "").strip() or "sqlite"
+    if backend not in {"sqlite", "postgres"}:
+        raise ValueError("RTC_TRTC_DOC_BACKEND must be sqlite or postgres.")
+    return backend
+
+
+def _postgres_index(
+    database_url: str, sources: Sequence[str], rules: Sequence[SectionVersion],
+) -> PostgresDocumentIndex:
+    if not database_url:
+        raise ValueError("DATABASE_URL is required for the PostgreSQL document backend.")
+    return PostgresDocumentIndex(database_url, sources, rules)
 
 
 def main() -> None:
@@ -371,12 +443,20 @@ def main() -> None:
     args = parser.parse_args()
     value = os.getenv("RTC_TRTC_DOC_INDEX", "").strip()
     index = args.index or (Path(value).expanduser() if value else DEFAULT_INDEX)
-    sources, section_versions = web_corpus() if args.web_corpus or os.getenv("RTC_TRTC_RAG", "").strip() == "1" else ((), ())
-    source = TrtcDocuments(index, sources=sources, section_versions=section_versions)
     try:
+        use_postgres = _document_backend() == "postgres"
+        if use_postgres and args.index is not None:
+            parser.error("--index is only available with the SQLite document backend.")
+        enabled = use_postgres or args.web_corpus or os.getenv("RTC_TRTC_RAG", "").strip() == "1"
+        sources, section_versions = web_corpus(postgres=use_postgres) if enabled else ((), ())
+        postgres = _postgres_index(os.getenv("DATABASE_URL", "").strip(), sources, section_versions) if use_postgres else None
+        source = TrtcDocuments(index, sources=sources, section_versions=section_versions, postgres=postgres)
         count = source.reimport()
-    except (OSError, sqlite3.Error, ValueError) as error:
+    except (OSError, PostgresError, sqlite3.Error, ValueError) as error:
         parser.exit(1, f"{error}\n")
+    if use_postgres:
+        print(f"Imported {count} searchable TRTC passages into PostgreSQL.")
+        return
     print(f"Imported {count} verified TRTC passages.")
     if sources:
         with closing(sqlite3.connect(index)) as connection:

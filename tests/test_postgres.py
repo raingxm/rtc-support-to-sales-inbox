@@ -5,6 +5,8 @@ import socket
 from contextlib import asynccontextmanager, contextmanager, ExitStack
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
@@ -14,12 +16,18 @@ from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 from uvicorn import Config, Server
 
+from api.document_search import SectionVersion
 from api.inbox import (
     DocumentationPage, HandoffRejected, Inbox, Letter, Owner, QuoteRejected, ReplyContextChanged, SAMPLES, SupportPerson,
     TicketNotFound, _Draft,
 )
 from api.postgres import PostgresTicketStore
 from api.main import create_app
+from api.model_analyzer import DocumentAnswer, DocumentEvidence
+from api.postgres_documents import PostgresDocumentIndex
+from api.trtc_documents import ReadingPage, TrtcDocuments, configured_documents
+from tests.evaluate_document_search import USER_SIG
+from tests.trtc_reading_pages import reading_page
 
 
 _TEST_DATABASE_URL = os.getenv("RTC_TEST_DATABASE_URL")
@@ -56,9 +64,9 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         return Inbox.open(SAMPLES, analyzer=FixedAnalyzer(), store=PostgresTicketStore(self.dsn))
 
     @asynccontextmanager
-    async def serve(self, *, listener_name=""):
+    async def serve(self, *, listener_name="", inbox=None):
         dsn = make_conninfo(self.dsn, application_name=listener_name)
-        app = create_app(self.open_inbox(), staff={"test-token": _SUPPORT}, database_url=dsn)
+        app = create_app(inbox if inbox is not None else self.open_inbox(), staff={"test-token": _SUPPORT}, database_url=dsn)
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             server = Server(Config(app, log_config=None, timeout_graceful_shutdown=2))
@@ -110,10 +118,121 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
 
             yield request
 
-    def open_customer_ticket(self, request, port, name):
-        _, response = request(port, "POST", "/customer-tickets", {"customer": name, "body": _PILOT})
+    def open_customer_ticket(self, request, port, name, body=_PILOT):
+        _, response = request(port, "POST", "/customer-tickets", {"customer": name, "body": body})
         self.assertEqual(response.status, 201)
         return json.load(response)
+
+    async def read_settled_ticket(self, request, port, ticket):
+        path = f"/customer-tickets/{ticket['id']}/{ticket['credential']}"
+        async with asyncio.timeout(4):
+            while True:
+                _, response = await asyncio.to_thread(request, port, "GET", path)
+                self.assertEqual(response.status, 200)
+                customer = json.load(response)
+                if not customer["awaiting_reply"]:
+                    break
+                await asyncio.sleep(.02)
+        _, response = await asyncio.to_thread(request, port, "GET", f"/tickets/{ticket['id']}", support=True)
+        self.assertEqual(response.status, 200)
+        return customer, json.load(response)
+
+    async def test_customer_and_support_see_usersig_evidence_imported_into_postgres(self):
+        auth_url = "https://cloud.tencent.com/document/product/647/17275"
+        demo_url = "https://cloud.tencent.com/document/product/647/32398"
+        demo_quote = "官方 Web Demo 在本地用 SDKSecretKey 生成测试 UserSig。"
+        console_quote = "在控制台选择 SDKAppID 和 UserID，生成调试用的 UserSig。"
+        production_quote = "正式环境由您的服务器计算 UserSig，并将签名返回给应用。"
+        evidence = ((demo_url, demo_quote), (auth_url, console_quote), (auth_url, production_quote))
+        pages = {demo_url: reading_page(demo_quote), auth_url: reading_page(console_quote, production_quote)}
+        document_removed = False
+        body = "Demo 在本地生成测试签名。自己接入可在控制台拿到调试签名。上线后由应用服务端签发。"
+
+        def answer(messages, excerpts):
+            self.assertEqual(messages, [USER_SIG])
+            self.assertLessEqual(len(excerpts), 12)
+            result = DocumentAnswer(answer=body, evidence=[DocumentEvidence(
+                excerpt=next(i for i, item in enumerate(excerpts) if item.url == url and quote in item.text),
+                quote=quote,
+            ) for url, quote in evidence])
+            if document_removed:
+                pages[auth_url] = reading_page(console_quote)
+            return result
+
+        with TemporaryDirectory() as directory:
+            sqlite_path = Path(directory) / "unused.sqlite3"
+            sqlite_path.write_text("No documents imported into SQLite", encoding="utf-8")
+            with patch.dict(os.environ, {
+                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
+            }):
+                def fetch(url):
+                    return pages.get(url, ReadingPage(404))
+
+                importer = configured_documents(database_url=self.dsn, fetch=fetch)
+                self.assertEqual(await asyncio.to_thread(importer.reimport), 2)
+                self.assertEqual(await asyncio.to_thread(importer.reimport), 2)
+                documents = configured_documents(answer, database_url=self.dsn, fetch=fetch)
+                inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents)
+                async with self.serve(inbox=inbox) as port:
+                    with self.http_requests() as request:
+                        ticket = await asyncio.to_thread(self.open_customer_ticket, request, port, "TRTC Web", USER_SIG)
+                        customer, support = await self.read_settled_ticket(request, port, ticket)
+                        document_removed = True
+                        next_ticket = await asyncio.to_thread(
+                            self.open_customer_ticket, request, port, "TRTC Web", USER_SIG,
+                        )
+                        unanswered, pending = await self.read_settled_ticket(request, port, next_ticket)
+
+        reply, = customer["replies"]
+        self.assertEqual(customer["messages"][0]["body"], USER_SIG)
+        self.assertEqual(reply["body"], body)
+        self.assertEqual([reply["citation"], *reply["additional_citations"]], [
+            {"url": url, "quote": quote} for url, quote in evidence
+        ])
+        self.assertEqual(support["replies"], customer["replies"])
+        self.assertIsNone(support["pending"])
+        self.assertEqual(unanswered["messages"][0]["body"], USER_SIG)
+        self.assertEqual([item["body"] for item in unanswered["replies"]], ["这次答不了。"])
+        self.assertEqual(pending["pending"]["reason"], "documentation-unopened")
+
+    async def test_postgres_omits_version_inapplicable_evidence_before_answering(self):
+        url = "https://trtc.io/document/59665"
+        heading = "Only subscribe while visible"
+        quote = "Set receiveWhenViewVisible to true when starting remote video."
+        page = ReadingPage(200, f"<article><h2>{heading}</h2><h3>Example</h3><p>{quote}</p></article>")
+        sources = (url,)
+        rules = (SectionVersion(url, heading, (5, 4, 0)),)
+        calls = []
+
+        def answer(messages, excerpts):
+            calls.append(messages)
+            self.assertEqual(excerpts[0].text, quote)
+            return DocumentAnswer(answer=quote, evidence=[DocumentEvidence(excerpt=0, quote=quote)])
+
+        with TemporaryDirectory() as directory:
+            documents = TrtcDocuments(
+                Path(directory) / "unused.sqlite3", fetch=lambda _: page, sources=sources, section_versions=rules,
+                answer=answer, postgres=PostgresDocumentIndex(self.dsn, sources, rules),
+            )
+            await asyncio.to_thread(documents.reimport)
+            inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents)
+
+            async def ask(version):
+                ticket = await inbox.submit(Letter(
+                    customer="RTC developer", body=f"How do I use receiveWhenViewVisible in Web SDK {version}?",
+                ), acknowledge=True)
+                async with asyncio.timeout(4):
+                    while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
+                        await asyncio.sleep(.02)
+                return view
+
+            old = await ask("5.3.0")
+            self.assertIsNone(old.replies[0].citation)
+            self.assertEqual(inbox.get(old.id, _SUPPORT).pending.reason, "documentation-unopened")
+            self.assertEqual(calls, [])
+
+            supported = await ask("5.4.0")
+            self.assertEqual(supported.replies[0].citation.quote, quote)
 
     def assert_event(self, response, name):
         frame = response.readline() + response.readline() + response.readline()
