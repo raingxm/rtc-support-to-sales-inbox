@@ -330,6 +330,239 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 self.assertIsNone(still_gone.replies[0].citation)
                 self.assertFalse(sqlite_path.exists())
 
+    async def test_two_instances_share_citation_invalidation_outage_windows_and_check_order(self):
+        url = "https://trtc.io/document/59655"
+        quote = "Listen for TRTC.EVENT.NETWORK_QUALITY to observe uplink and downlink quality."
+        second_quote = "The callback reports uplinkQuality and downlinkQuality every two seconds."
+        clock = _Clock()
+        pages_a = {url: ReadingPage(200, f"<article><h2>Network</h2><p>{quote}</p><p>{second_quote}</p></article>")}
+        pages_b = dict(pages_a)
+
+        def answer(messages, excerpts):
+            target = second_quote if "two seconds" in messages[-1] else quote
+            idx = next((i for i, item in enumerate(excerpts) if item.url == url and target in item.text), None)
+            if idx is None:
+                return DocumentAnswer(answer=None, evidence=[])
+            return DocumentAnswer(answer=target, evidence=[DocumentEvidence(excerpt=idx, quote=target)])
+
+        def build_inbox(fetch_fn):
+            docs = TrtcDocuments(
+                Path("unused.sqlite3"), fetch=fetch_fn, now=clock.now, sources=(url,), answer=answer,
+                postgres=PostgresDocumentIndex(self.dsn, (url,), ()),
+            )
+            return docs, Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=docs, clock=clock)
+
+        docs_a, inbox_a = build_inbox(lambda u: pages_a.get(u, ReadingPage(404)))
+        docs_b, inbox_b = build_inbox(lambda u: pages_b.get(u, ReadingPage(404)))
+        await asyncio.to_thread(docs_b.reimport)
+
+        async with self.serve(inbox=inbox_a) as port_a, self.serve(inbox=inbox_b) as port_b:
+            with self.http_requests() as request:
+                # Instance A answers the initial question on a shared ticket; Instance B reads the same history.
+                ticket = await asyncio.to_thread(
+                    self.open_customer_ticket, request, port_a, "Dual Instance",
+                    "What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?",
+                )
+                first_customer, _ = await self.read_settled_ticket(request, port_b, ticket)
+                self.assertEqual(first_customer["replies"][0]["citation"]["quote"], quote)
+
+                # Temporary outages (408, 429, 503) allow < 48h, reject exact 48h and > 48h.
+                base_time = clock.now()
+                for status, delta, allowed in (
+                    (408, timedelta(hours=47, minutes=59, seconds=59), True),
+                    (429, timedelta(hours=48), False),
+                    (503, timedelta(hours=49), False),
+                ):
+                    clock.current = base_time + delta
+                    pages_a[url] = ReadingPage(status)
+                    probe = await asyncio.to_thread(
+                        self.open_customer_ticket, request, port_a, "Outage Probe",
+                        "What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?",
+                    )
+                    probe_customer, probe_support = await self.read_settled_ticket(request, port_a, probe)
+                    self.assertEqual(probe_customer["replies"][0]["citation"] is not None, allowed)
+                    self.assertEqual(probe_support["pending"] is None, allowed)
+
+                # Restore and reimport, then test 404, 410 and deleted quote committed by Instance B
+                # while Instance A experiences a 503 outage (so A must rely on shared PostgreSQL state).
+                for invalid_page in (
+                    ReadingPage(404),
+                    ReadingPage(410),
+                    ReadingPage(200, f"<article><h2>Network</h2><p>{quote}</p></article>"),
+                ):
+                    clock.current = base_time + timedelta(hours=50)
+                    base_time = clock.now()
+                    pages_b[url] = ReadingPage(
+                        200, f"<article><h2>Network</h2><p>{quote}</p><p>{second_quote}</p></article>",
+                    )
+                    await asyncio.to_thread(docs_b.reimport)
+                    pages_a[url] = ReadingPage(503)
+                    pages_b[url] = invalid_page
+                    await asyncio.to_thread(docs_b.reimport)
+
+                    _, follow = await asyncio.to_thread(
+                        request, port_a, "POST",
+                        f"/customer-tickets/{ticket['id']}/{ticket['credential']}/messages",
+                        {"body": "Does NETWORK_QUALITY report every two seconds in Web SDK v5?"},
+                    )
+                    self.assertEqual(follow.status, 200)
+                    after_customer, after_support = await self.read_settled_ticket(request, port_a, ticket)
+                    # Earlier published reply stays intact, while the newly invalidated quote is not published.
+                    self.assertEqual(after_customer["replies"][0]["citation"]["quote"], quote)
+                    self.assertIsNone(after_customer["replies"][-1]["citation"])
+                    self.assertEqual(after_support["pending"]["reason"], "documentation-unopened")
+
+                # An older check on Instance A finishing with 200 after Instance B's 410 must not restore citations.
+                pages_b[url] = ReadingPage(
+                    200, f"<article><h2>Network</h2><p>{quote}</p><p>{second_quote}</p></article>",
+                )
+                await asyncio.to_thread(docs_b.reimport)
+                started_old = Event()
+                release_old = Event()
+
+                def slow_fetch_a(u):
+                    if u == url and not started_old.is_set():
+                        started_old.set()
+                        if not release_old.wait(timeout=5):
+                            raise TimeoutError
+                        return ReadingPage(200, f"<article><h2>Network</h2><p>{quote}</p></article>")
+                    return ReadingPage(503)
+
+                slow_docs_a, slow_inbox_a = build_inbox(slow_fetch_a)
+                slow_turn = asyncio.create_task(
+                    slow_inbox_a.submit(
+                        Letter(customer="Race", body="What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?"),
+                        acknowledge=True,
+                    )
+                )
+                ticket_old = await slow_turn
+                try:
+                    self.assertTrue(await asyncio.to_thread(started_old.wait, 2))
+                    pages_b[url] = ReadingPage(410)
+                    await asyncio.to_thread(docs_b.reimport)
+                finally:
+                    release_old.set()
+                async with asyncio.timeout(4):
+                    while (settled_old := slow_inbox_a.open_customer(ticket_old.id, ticket_old.credential)).awaiting_reply:
+                        await asyncio.sleep(.02)
+                self.assertIsNone(settled_old.replies[-1].citation)
+                self.assertFalse(
+                    slow_docs_a.can_publish(
+                        DocumentationPage(url=url, quote=quote, explanation="stale"), clock.now(),
+                    )
+                )
+
+    async def test_publication_and_invalidation_serialize_within_ticket_transaction(self):
+        url = "https://trtc.io/document/59655"
+        quote = "Listen for TRTC.EVENT.NETWORK_QUALITY to observe uplink and downlink quality."
+        valid_html = f"<article><h2>Network</h2><p>{quote}</p></article>"
+        clock = _Clock()
+        pages = {url: ReadingPage(200, valid_html)}
+
+        def answer(messages, excerpts):
+            idx = next(i for i, item in enumerate(excerpts) if item.url == url and quote in item.text)
+            return DocumentAnswer(answer=quote, evidence=[DocumentEvidence(excerpt=idx, quote=quote)])
+
+        # Case 1: Publication check acquires FOR SHARE inside the ticket write transaction;
+        # a concurrent invalidation blocks until the ticket reply commits.
+        checked_in_tx = Event()
+        release_tx_commit = Event()
+        invalidation_done = Event()
+
+        class PausingStore(PostgresTicketStore):
+            def _write(self, connection, previous, ticket):
+                result = super()._write(connection, previous, ticket)
+                if previous.awaiting_reply and not ticket.awaiting_reply and checked_in_tx is not None:
+                    checked_in_tx.set()
+                    if not release_tx_commit.wait(timeout=5):
+                        raise TimeoutError
+                return result
+
+        index_a = PostgresDocumentIndex(self.dsn, (url,), ())
+        index_b = PostgresDocumentIndex(self.dsn, (url,), ())
+        ready_to_land = asyncio.Event()
+        release_land = asyncio.Event()
+
+        class PausingDocuments(TrtcDocuments):
+            async def open_turn(self, messages):
+                result = await super().open_turn(messages)
+                ready_to_land.set()
+                await release_land.wait()
+                return result
+
+        docs_a = PausingDocuments(
+            Path("unused.sqlite3"), fetch=lambda u: pages.get(u, ReadingPage(404)),
+            now=clock.now, sources=(url,), answer=answer, postgres=index_a,
+        )
+        await asyncio.to_thread(docs_a.reimport)
+        inbox_a = Inbox.open(SAMPLES, store=PausingStore(self.dsn), documents=docs_a, clock=clock)
+
+        ticket_1 = await inbox_a.submit(
+            Letter(customer="Tx Lock", body="What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?"),
+            acknowledge=True,
+        )
+        await asyncio.wait_for(ready_to_land.wait(), timeout=3)
+        started_b_check = await asyncio.to_thread(index_b.begin_check, url)
+        release_land.set()
+        self.assertTrue(await asyncio.to_thread(checked_in_tx.wait, 3))
+
+        def invalidate_on_b():
+            index_b.replace_page(url, started_b_check, [], clock.now())
+            invalidation_done.set()
+
+        invalidation_task = asyncio.create_task(asyncio.to_thread(invalidate_on_b))
+        try:
+            async with asyncio.timeout(2):
+                while True:
+                    with connect(self.dsn) as observer:
+                        waiting = observer.execute(
+                            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = %s AND query LIKE %s",
+                            ("Lock", "%UPDATE rtc_document_pages%"),
+                        ).fetchone()[0]
+                    if waiting >= 1:
+                        break
+                    await asyncio.sleep(0.02)
+            self.assertFalse(invalidation_done.is_set())
+        finally:
+            release_tx_commit.set()
+        await asyncio.wait_for(invalidation_task, timeout=4)
+        async with asyncio.timeout(4):
+            while (view_1 := inbox_a.open_customer(ticket_1.id, ticket_1.credential)).awaiting_reply:
+                await asyncio.sleep(.02)
+        self.assertEqual(view_1.replies[0].citation.quote, quote)
+
+        # Case 2: Invalidation holds the page lock and commits BEFORE publication acquires FOR SHARE;
+        # even when open_turn already built RetrievedPage, publication waits and sees the invalidation.
+        pages[url] = ReadingPage(200, valid_html)
+        await asyncio.to_thread(docs_a.reimport)
+        ready_to_land.clear()
+        release_land.clear()
+        inbox_2 = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=docs_a, clock=clock)
+        ticket_2 = await inbox_2.submit(
+            Letter(customer="Invalidate First", body="What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?"),
+            acknowledge=True,
+        )
+        await asyncio.wait_for(ready_to_land.wait(), timeout=3)
+
+        check_num = await asyncio.to_thread(index_b.begin_check, url)
+        with connect(self.dsn) as inv_conn:
+            inv_conn.execute(
+                "UPDATE rtc_document_pages SET check_applied = %s, verified_at = NULL WHERE url = %s",
+                (check_num, url),
+            )
+            inv_conn.execute("DELETE FROM rtc_document_passages WHERE url = %s", (url,))
+            release_land.set()
+            await asyncio.sleep(0.15)
+            # Publication is blocked on FOR SHARE while invalidation transaction is uncommitted.
+            self.assertTrue(inbox_2.open_customer(ticket_2.id, ticket_2.credential).awaiting_reply)
+            inv_conn.commit()
+
+        async with asyncio.timeout(4):
+            while (view_2 := inbox_2.open_customer(ticket_2.id, ticket_2.credential)).awaiting_reply:
+                await asyncio.sleep(.02)
+        self.assertIsNone(view_2.replies[0].citation)
+        self.assertEqual(inbox_2.get(ticket_2.id, _SUPPORT).pending.reason, "documentation-unopened")
+
     def assert_event(self, response, name):
         frame = response.readline() + response.readline() + response.readline()
         self.assertEqual(frame, f"event: {name}\ndata: {{}}\n\n".encode())
