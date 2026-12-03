@@ -644,6 +644,102 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         low_quote = next(item.text for item in all_cands if item not in top_one)
         self.assertEqual(index.diagnose_miss((url_a,), low_quote, None, all_cands), "outside top 12")
 
+    async def test_sqlite_rollback_export_preserves_tickets_and_excludes_revoked_citations(self):
+        url_keep = "https://trtc.io/document/59655"
+        url_revoke = "https://trtc.io/document/35166"
+        network_quote = "Listen for TRTC.EVENT.NETWORK_QUALITY to observe uplink and downlink quality."
+        auth_quote = "Use the TRTC console to generate a temporary UserSig during local testing."
+        pages = reading_pages()
+        pages[url_keep] = ReadingPage(200, f"<article><h2>Network</h2><p>{network_quote}</p></article>")
+        pages[url_revoke] = ReadingPage(200, f"<article><h2>UserSig</h2><p>{auth_quote}</p></article>")
+        clock = _Clock()
+
+        def fetch(url):
+            return pages.get(url, ReadingPage(404))
+
+        def answer(messages, excerpts):
+            target = network_quote if "NETWORK_QUALITY" in messages[-1] else auth_quote
+            idx = next((i for i, item in enumerate(excerpts) if target in item.text), None)
+            if idx is None:
+                return DocumentAnswer(answer=None, evidence=[])
+            return DocumentAnswer(answer=target, evidence=[DocumentEvidence(excerpt=idx, quote=target)])
+
+        async def ask(inbox, body):
+            ticket = await inbox.submit(Letter(customer="Cutover", body=body), acknowledge=True)
+            async with asyncio.timeout(4):
+                while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
+                    await asyncio.sleep(.02)
+            return ticket, view
+
+        with TemporaryDirectory() as directory:
+            sqlite_path = Path(directory) / "passages.sqlite3"
+            # 1. Pre-cutover SQLite holds valid curated and searchable quotes on disk.
+            with patch.dict(os.environ, {
+                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "sqlite", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
+            }):
+                pre_sqlite = configured_documents(answer, database_url=self.dsn, fetch=fetch)
+                pre_sqlite._now = clock.now
+                await asyncio.to_thread(pre_sqlite.reimport)
+
+            # 2. Cut over to PostgreSQL at T0 and publish a cited reply on a persisted ticket.
+            with patch.dict(os.environ, {
+                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
+            }):
+                pg_docs = configured_documents(answer, database_url=self.dsn, fetch=fetch)
+                pg_docs._now = clock.now
+                await asyncio.to_thread(pg_docs.reimport)
+                pg_inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=pg_docs, clock=clock)
+                saved_ticket, saved_view = await ask(pg_inbox, "How do I get a temporary UserSig in Web SDK v5?")
+                self.assertEqual(saved_view.replies[0].citation.quote, auth_quote)
+
+                # 3. Ten hours later, url_revoke becomes 404 and WEB_EN removes JOIN in PostgreSQL,
+                # while stale sqlite_path on disk still had both quotes from pre-cutover.
+                clock.advance(10 * 3600)
+                pages[url_revoke] = ReadingPage(404)
+                pages[WEB_EN] = ReadingPage(200, "<article><p>Removed entry example</p></article>")
+                pages[WEB_ZH] = ReadingPage(404)
+                _, revoked_pg = await ask(pg_inbox, "How do I get a temporary UserSig in Web SDK v5?")
+                self.assertIsNone(revoked_pg.replies[0].citation)
+                _, revoked_curated_pg = await ask(pg_inbox, PILOT_CASES[6].question)
+                self.assertIsNone(revoked_curated_pg.replies[0].citation)
+
+                # 4. During a total upstream 503 outage, export PostgreSQL's current valid state to SQLite.
+                for key in list(pages):
+                    pages[key] = ReadingPage(503)
+                exported_quotes, exported_sections = await asyncio.to_thread(
+                    pg_docs._postgres.export_to_sqlite, sqlite_path,
+                )
+                self.assertGreater(exported_quotes, 0)
+                self.assertEqual(exported_sections, 1)
+
+            # 5. Roll back to SQLite: existing tickets/replies survive, revoked quotes stay revoked,
+            # and unrevoked quotes retain their original T0 verified_at timestamp rather than resetting 48h.
+            with patch.dict(os.environ, {
+                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "sqlite", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
+            }):
+                rb_docs = configured_documents(answer, database_url=self.dsn, fetch=fetch)
+                rb_docs._now = clock.now
+                rb_inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=rb_docs, clock=clock)
+
+                kept = rb_inbox.open_customer(saved_ticket.id, saved_ticket.credential)
+                self.assertEqual(kept.replies[0].citation.quote, auth_quote)
+                self.assertEqual(rb_inbox.get(saved_ticket.id, _SUPPORT).replies, kept.replies)
+
+                _, after_rb_auth = await ask(rb_inbox, "How do I get a temporary UserSig in Web SDK v5?")
+                self.assertIsNone(after_rb_auth.replies[0].citation)
+                _, after_rb_curated = await ask(rb_inbox, PILOT_CASES[6].question)
+                self.assertIsNone(after_rb_curated.replies[0].citation)
+
+                # T0 + 47h59m (37h59m after rollback): url_keep is still under 48h from T0.
+                clock.advance(37 * 3600 + 59 * 60)
+                _, still_fresh = await ask(rb_inbox, "What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?")
+                self.assertEqual(still_fresh.replies[0].citation.quote, network_quote)
+
+                # T0 + 48h01m: expires on schedule from T0.
+                clock.advance(2 * 60)
+                _, now_expired = await ask(rb_inbox, "What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?")
+                self.assertIsNone(now_expired.replies[0].citation)
+
     def assert_event(self, response, name):
         frame = response.readline() + response.readline() + response.readline()
         self.assertEqual(frame, f"event: {name}\ndata: {{}}\n\n".encode())

@@ -31,7 +31,8 @@ account, running job or environment from public docs. If you cannot answer the w
 excerpts, return null and no evidence. Otherwise give concise practical steps in the language of the latest
 message. If the customer only supplies an SDK version, continue the previous question in its language.
 Include up to four evidence items, using the supplied zero-based excerpt indexes and short,
-contiguous verbatim quotes. Every factual claim or step in your answer must be supported by those quotes.
+contiguous verbatim quotes (each quote must be an exact contiguous substring of that excerpt's text,
+never skipping lines or combining separate lines). Every factual claim or step in your answer must be supported by those quotes.
 An FAQ can support steps if it actually states them. If it only points to a guide, use the guide.
 If sources conflict and the SDK version doesn't resolve the conflict, return null and no evidence.
 Keep source links out of the answer; the application attaches the verified sources."""
@@ -76,7 +77,7 @@ class _OpenAIAnalyzer:
             ],
         }, ensure_ascii=False)
         return DocumentAnswer.model_validate_json(self._request(
-            body, _DOCUMENT_INSTRUCTIONS, "rtc_document_answer", DocumentAnswer, timeout=12,
+            body, _DOCUMENT_INSTRUCTIONS, "rtc_document_answer", DocumentAnswer, timeout=20,
         ))
 
     def _request(self, body: str, instructions: str, name: str, schema: type[BaseModel], *, timeout: int = 30) -> str:
