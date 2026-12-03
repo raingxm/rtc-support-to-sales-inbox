@@ -1,7 +1,7 @@
 """Official reading page storage and search for the PostgreSQL document backend."""
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from math import log
 
@@ -42,6 +42,11 @@ class PostgresDocumentIndex:
         self._database_url = database_url
         self._sources = list(sources)
         self._rules = tuple(rules)
+        self._initialized = False
+
+    def _ready(self) -> None:
+        if not self._initialized:
+            self.initialize()
 
     def initialize(self) -> None:
         with connect(self._database_url, connect_timeout=5) as connection:
@@ -72,8 +77,18 @@ class PostgresDocumentIndex:
                 CREATE INDEX IF NOT EXISTS rtc_document_passages_fts
                 ON rtc_document_passages USING GIN (search_vector)
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS rtc_document_quotes (
+                    key text NOT NULL,
+                    url text NOT NULL REFERENCES rtc_document_pages(url),
+                    quote text NOT NULL,
+                    PRIMARY KEY (key, url)
+                )
+            """)
+        self._initialized = True
 
     def begin_check(self, url: str) -> int:
+        self._ready()
         with connect(self._database_url, connect_timeout=5) as connection:
             check, = connection.execute("""
                 INSERT INTO rtc_document_pages (url, check_started) VALUES (%s, 1)
@@ -82,7 +97,16 @@ class PostgresDocumentIndex:
             """, (url,)).fetchone()
         return check
 
-    def replace_page(self, url: str, check: int, sections: Sequence[tuple[str, list[str]]], at: datetime) -> None:
+    def replace_page(
+        self, url: str, check: int, sections: Sequence[tuple[str, list[str]]], at: datetime,
+        quotes: Mapping[str, str] | None = None, *, importing: bool = False,
+    ) -> None:
+        """Apply one completed page check unless a check that started later has already been applied.
+
+        Searchable passages, their SDK scopes and curated quotes change together with the page's
+        verification time, so other instances never see half of a refresh.
+        """
+        self._ready()
         language = document_language(url)
         rows = []
         for ordinal, (section, quote) in enumerate(chunk_sections(sections)):
@@ -90,13 +114,24 @@ class PostgresDocumentIndex:
             heading, body = heading_terms(section), document_terms(quote)
             rows.append((url, ordinal, section, quote, language, list(minimum) if minimum else None,
                          heading, body, _search_vector(heading, body)))
+        quotes = dict(quotes or {})
         with connect(self._database_url, connect_timeout=5) as connection:
             applied = connection.execute("""
-                UPDATE rtc_document_pages SET check_applied = %s, verified_at = %s
+                UPDATE rtc_document_pages SET check_applied = %s
                 WHERE url = %s AND check_applied < %s
-            """, (check, at if rows else None, url, check)).rowcount
+            """, (check, url, check)).rowcount
             if not applied:
                 return
+            previous = dict(connection.execute(
+                "DELETE FROM rtc_document_quotes WHERE url = %s RETURNING key, quote", (url,),
+            ).fetchall())
+            # A check during service never swaps in changed wording; only a manual import accepts it.
+            kept = [(key, url, quote) for key, quote in quotes.items()
+                    if importing or previous.get(key, quote) == quote]
+            connection.execute(
+                "UPDATE rtc_document_pages SET verified_at = %s WHERE url = %s",
+                (at if rows or kept else None, url),
+            )
             connection.execute("DELETE FROM rtc_document_passages WHERE url = %s", (url,))
             with connection.cursor() as cursor:
                 cursor.executemany("""
@@ -104,21 +139,48 @@ class PostgresDocumentIndex:
                         minimum_version, heading_terms, body_terms, search_vector)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::tsvector)
                 """, rows)
+                cursor.executemany("INSERT INTO rtc_document_quotes (key, url, quote) VALUES (%s, %s, %s)", kept)
 
     def count(self) -> int:
+        self._ready()
         with connect(self._database_url, connect_timeout=5) as connection:
             count, = connection.execute("""
                 SELECT count(*) FROM rtc_document_passages WHERE url = ANY(%s)
             """, (self._sources,)).fetchone()
         return count
 
+    def quote_count(self) -> int:
+        self._ready()
+        with connect(self._database_url, connect_timeout=5) as connection:
+            count, = connection.execute("SELECT count(*) FROM rtc_document_quotes").fetchone()
+        return count
+
+    def curated(self, key: str, url: str) -> tuple[str, datetime] | None:
+        self._ready()
+        with connect(self._database_url, connect_timeout=5) as connection:
+            row = connection.execute("""
+                SELECT q.quote, p.verified_at FROM rtc_document_quotes q JOIN rtc_document_pages p USING (url)
+                WHERE q.key = %s AND q.url = %s AND p.verified_at IS NOT NULL
+            """, (key, url)).fetchone()
+        return None if row is None else (row[0], row[1])
+
+    def verifies_curated(self, key: str, url: str, quote: str, verified_after: datetime) -> bool:
+        self._ready()
+        with connect(self._database_url, connect_timeout=5) as connection:
+            row = connection.execute("""
+                SELECT 1 FROM rtc_document_quotes q JOIN rtc_document_pages p USING (url)
+                WHERE q.key = %s AND q.url = %s AND q.quote = %s AND p.verified_at > %s
+            """, (key, url, quote, verified_after)).fetchone()
+        return row is not None
+
     def search(
         self, latest: str, previous: str, language: str, *, version: SdkVersion | None = None,
         restrict_versions: bool = True, limit: int = 12,
     ) -> list[SearchExcerpt]:
         terms = query_terms(latest)
-        if not terms:
+        if not terms or not self._sources:
             return []
+        self._ready()
         expression = " | ".join(f"'{term}'" for term in terms)
         with connect(self._database_url, connect_timeout=5) as connection:
             # Candidates and BM25 statistics must describe the same committed corpus.
@@ -158,6 +220,7 @@ class PostgresDocumentIndex:
     def verifies(
         self, citations: Sequence[tuple[str, str]], version: SdkVersion | None, verified_after: datetime,
     ) -> bool:
+        self._ready()
         urls, quotes = zip(*citations, strict=True)
         with connect(self._database_url, connect_timeout=5) as connection:
             result, = connection.execute(f"""

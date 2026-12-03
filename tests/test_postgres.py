@@ -27,7 +27,8 @@ from api.model_analyzer import DocumentAnswer, DocumentEvidence
 from api.postgres_documents import PostgresDocumentIndex
 from api.trtc_documents import ReadingPage, TrtcDocuments, configured_documents
 from tests.evaluate_document_search import USER_SIG
-from tests.trtc_reading_pages import reading_page
+from tests.trtc_pilot_cases import CASES as PILOT_CASES
+from tests.trtc_reading_pages import JOIN, WEB_EN, WEB_ZH, reading_page, reading_pages
 
 
 _TEST_DATABASE_URL = os.getenv("RTC_TEST_DATABASE_URL")
@@ -233,6 +234,101 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
 
             supported = await ask("5.4.0")
             self.assertEqual(supported.replies[0].citation.quote, quote)
+
+    async def test_postgres_serves_curated_quotes_and_full_web_corpus_without_sqlite(self):
+        network_url = "https://trtc.io/document/59655"
+        network_quote = "Listen for TRTC.EVENT.NETWORK_QUALITY to observe uplink and downlink quality."
+        pages = reading_pages()
+        pages[network_url] = ReadingPage(
+            200, f"<article><h2>Network quality</h2><p>{network_quote}</p></article>",
+        )
+        clock = _Clock()
+
+        def fetch(url):
+            return pages.get(url, ReadingPage(404))
+
+        def answer(messages, excerpts):
+            if "NETWORK_QUALITY" not in messages[-1]:
+                return DocumentAnswer(answer=None, evidence=[])
+            idx = next(i for i, item in enumerate(excerpts) if item.url == network_url and network_quote in item.text)
+            return DocumentAnswer(
+                answer="Listen for NETWORK_QUALITY.",
+                evidence=[DocumentEvidence(excerpt=idx, quote=network_quote)],
+            )
+
+        with TemporaryDirectory() as directory:
+            sqlite_path = Path(directory) / "never" / "created.sqlite3"
+            with patch.dict(os.environ, {
+                "RTC_TRTC_RAG": "0", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
+            }):
+                curated_only = configured_documents(database_url=self.dsn, fetch=fetch)
+                curated_only._now = clock.now
+                self.assertEqual(await asyncio.to_thread(curated_only.reimport), 1)
+                self.assertEqual(await asyncio.to_thread(curated_only.reimport), 1)
+                pages[network_url] = ReadingPage(503)
+                with self.assertRaisesRegex(ValueError, network_url):
+                    await asyncio.to_thread(curated_only.reimport)
+                pages[network_url] = ReadingPage(
+                    200, f"<article><h2>Network quality</h2><p>{network_quote}</p></article>",
+                )
+
+            with patch.dict(os.environ, {
+                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
+            }):
+                documents = configured_documents(answer, database_url=self.dsn, fetch=fetch)
+                documents._now = clock.now
+                inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents, clock=clock)
+
+                async def ask(body):
+                    ticket = await inbox.submit(Letter(customer="Pilot", body=body), acknowledge=True)
+                    async with asyncio.timeout(4):
+                        while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
+                            await asyncio.sleep(.02)
+                    return ticket, view
+
+                for case in PILOT_CASES:
+                    with self.subTest(case=case.name):
+                        ticket, view = await ask(case.question)
+                        reply, = view.replies
+                        self.assertIn(case.expected_reply, reply.body)
+                        if case.expected_quote is not None:
+                            self.assertIn(case.expected_quote, reply.citation.quote)
+                            self.assertIsNone(inbox.get(ticket.id, _SUPPORT).pending)
+                        else:
+                            self.assertIsNone(reply.citation)
+                            self.assertEqual(inbox.get(ticket.id, _SUPPORT).pending.reason, "documentation-unopened")
+
+                _, web_view = await ask("What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?")
+                self.assertEqual(web_view.replies[0].citation.quote, network_quote)
+
+                # Runtime verification must not silently swap in changed curated wording; manual reimport does.
+                changed = JOIN.replace("1234", "9876")
+                pages[WEB_EN] = reading_page(changed, "If you need to use a string type roomId, use strRoomId.")
+                pages[WEB_ZH] = ReadingPage(404)
+                _, rejected = await ask(PILOT_CASES[6].question)
+                self.assertIsNone(rejected.replies[0].citation)
+                await asyncio.to_thread(documents.reimport)
+                _, updated = await ask(PILOT_CASES[6].question)
+                self.assertEqual(updated.replies[0].citation.quote, changed)
+
+                # Temporary outage keeps the verified quote for under 48 hours, while 404 revokes it immediately.
+                pages[WEB_EN] = ReadingPage(503)
+                clock.advance(47 * 3600)
+                _, cached = await ask(PILOT_CASES[6].question)
+                self.assertEqual(cached.replies[0].citation.quote, changed)
+                clock.advance(2 * 3600)
+                _, expired = await ask(PILOT_CASES[6].question)
+                self.assertIsNone(expired.replies[0].citation)
+
+                pages[WEB_EN] = reading_page(changed)
+                await asyncio.to_thread(documents.reimport)
+                pages[WEB_EN] = ReadingPage(404)
+                _, gone = await ask(PILOT_CASES[6].question)
+                self.assertIsNone(gone.replies[0].citation)
+                pages[WEB_EN] = ReadingPage(503)
+                _, still_gone = await ask(PILOT_CASES[6].question)
+                self.assertIsNone(still_gone.replies[0].citation)
+                self.assertFalse(sqlite_path.exists())
 
     def assert_event(self, response, name):
         frame = response.readline() + response.readline() + response.readline()

@@ -21,14 +21,6 @@
   "https://trtc.io/document/59666",
   "https://trtc.io/zh/document/59666"
  ],
- "postgres_pilot_pages": [
-  "https://cloud.tencent.com/document/product/647/17275",
-  "https://cloud.tencent.com/document/product/647/32398",
-  "https://trtc.io/document/35166",
-  "https://trtc.io/zh/document/35166",
-  "https://trtc.io/document/35607",
-  "https://trtc.io/zh/document/35607"
- ],
  "section_versions": [
   {"url": "https://trtc.io/document/59665", "heading": "Enable \"receiveWhenViewVisible\"", "minimum": "5.4.0"},
   {"url": "https://trtc.io/zh/document/59665", "heading": "开启\"receiveWhenViewVisible\"", "minimum": "5.4.0"},
