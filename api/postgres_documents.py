@@ -1,11 +1,13 @@
 """Official reading page storage and search for the PostgreSQL document backend."""
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from math import log
 
-from psycopg import IsolationLevel, connect
+from psycopg import Connection, IsolationLevel, connect
 
 from api.document_search import (
     SdkVersion, SearchExcerpt, SectionVersion, chunk_sections, document_language, document_terms, heading_terms,
@@ -15,6 +17,19 @@ from api.document_search import (
 
 _PILOT_CANDIDATE_LIMIT = 96
 _ELIGIBLE_VERSION = "(minimum_version IS NULL OR minimum_version <= %s::integer[])"
+_PUBLICATION_CONNECTION: ContextVar[tuple[str, Connection] | None] = ContextVar(
+    "rtc_publication_connection", default=None,
+)
+
+
+@contextmanager
+def publication_transaction(database_url: str, connection: Connection) -> Iterator[None]:
+    """Share the ticket write transaction with citation checks on the same database."""
+    token = _PUBLICATION_CONNECTION.set((database_url, connection))
+    try:
+        yield
+    finally:
+        _PUBLICATION_CONNECTION.reset(token)
 
 
 def _search_vector(heading: list[str], body: list[str]) -> str:
@@ -164,9 +179,21 @@ class PostgresDocumentIndex:
             """, (key, url)).fetchone()
         return None if row is None else (row[0], row[1])
 
+    @contextmanager
+    def _publication_connection(self) -> Iterator[Connection]:
+        active = _PUBLICATION_CONNECTION.get()
+        if active is not None and active[0] == self._database_url and not active[1].closed:
+            with active[1].transaction():
+                yield active[1]
+            return
+        with connect(self._database_url, connect_timeout=5) as connection:
+            yield connection
+
     def verifies_curated(self, key: str, url: str, quote: str, verified_after: datetime) -> bool:
         self._ready()
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._publication_connection() as connection:
+            if connection.execute("SELECT 1 FROM rtc_document_pages WHERE url = %s FOR SHARE", (url,)).fetchone() is None:
+                return False
             row = connection.execute("""
                 SELECT 1 FROM rtc_document_quotes q JOIN rtc_document_pages p USING (url)
                 WHERE q.key = %s AND q.url = %s AND q.quote = %s AND p.verified_at > %s
@@ -222,7 +249,16 @@ class PostgresDocumentIndex:
     ) -> bool:
         self._ready()
         urls, quotes = zip(*citations, strict=True)
-        with connect(self._database_url, connect_timeout=5) as connection:
+        distinct_urls = sorted(set(urls))
+        with self._publication_connection() as connection:
+            locked = connection.execute("""
+                SELECT url FROM rtc_document_pages
+                WHERE url = ANY(%s)
+                ORDER BY url COLLATE "C"
+                FOR SHARE
+            """, (distinct_urls,)).fetchall()
+            if len(locked) != len(distinct_urls):
+                return False
             result, = connection.execute(f"""
                 SELECT NOT EXISTS (
                     SELECT 1 FROM unnest(%s::text[], %s::text[]) AS citation(url, quote)

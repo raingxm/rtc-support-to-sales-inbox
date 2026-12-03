@@ -8,6 +8,7 @@ from api.inbox import (
     STOPPED_WAITING, CustomerMessage, Owner, PendingReason, Reply, Ticket, TicketContent, TicketNotFound,
     Triage,
 )
+from api.postgres_documents import publication_transaction
 
 
 _CREATE_TICKETS = """
@@ -160,7 +161,8 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(started.id)
             latest = _ticket(row)
-            updated = latest.with_analysis(started, triage, title, publication, late=late)
+            with publication_transaction(self._database_url, connection):
+                updated = latest.with_analysis(started, triage, title, publication, late=late)
             return latest if updated is latest else self._write(connection, latest, updated)
 
     def mark_stopped_waiting(self, started: Ticket) -> Ticket:
