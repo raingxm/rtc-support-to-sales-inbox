@@ -463,10 +463,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Refresh the curated TRTC document index.")
     parser.add_argument("--index", type=Path, help="Override RTC_TRTC_DOC_INDEX for this import.")
     parser.add_argument("--web-corpus", action="store_true", help="Also index the approved Web SDK reading pages.")
+    parser.add_argument(
+        "--export-sqlite", type=Path, metavar="PATH",
+        help="Export current valid PostgreSQL quotes and passages to a SQLite index for safe rollback.",
+    )
     args = parser.parse_args()
     value = os.getenv("RTC_TRTC_DOC_INDEX", "").strip()
     index = args.index or (Path(value).expanduser() if value else DEFAULT_INDEX)
     try:
+        if args.export_sqlite is not None:
+            if args.index is not None or args.web_corpus:
+                parser.error("--export-sqlite cannot be combined with --index or --web-corpus.")
+            sources, section_versions = web_corpus()
+            postgres = _postgres_index(os.getenv("DATABASE_URL", "").strip(), sources, section_versions)
+            quotes, sections = postgres.export_to_sqlite(args.export_sqlite.expanduser())
+            print(
+                f"Exported {quotes} verified TRTC passages and {sections} searchable sections "
+                f"from PostgreSQL to {args.export_sqlite}."
+            )
+            return
         use_postgres = _document_backend() == "postgres"
         if use_postgres and args.index is not None:
             parser.error("--index is only available with the SQLite document backend.")

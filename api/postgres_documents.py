@@ -1,19 +1,22 @@
 """Official reading page storage and search for the PostgreSQL document backend."""
 
+import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from math import log
+from pathlib import Path
 from threading import Lock
+from uuid import uuid4
 
 from psycopg import Connection, IsolationLevel, connect
 
 from api.document_search import (
-    SdkVersion, SearchExcerpt, SectionVersion, chunk_sections, document_language, document_terms, heading_terms,
-    query_terms, rank_excerpts,
+    SdkVersion, SearchExcerpt, SectionVersion, chunk_sections, create_index, document_language, document_terms,
+    heading_terms, query_terms, rank_excerpts,
 )
 
 
@@ -370,3 +373,76 @@ class PostgresDocumentIndex:
             """, (list(urls), list(quotes), self._sources, list(version) if version else None,
                   verified_after)).fetchone()
         return result
+
+    def export_to_sqlite(self, sqlite_path: Path) -> tuple[int, int]:
+        """Atomically overwrite a SQLite index with PostgreSQL's current valid quotes and passages.
+
+        Pages or quotes revoked in PostgreSQL are excluded, and original verified_at timestamps and
+        check counters are preserved so rolling back to SQLite cannot revive revoked citations.
+        """
+        self._ready()
+        with connect(self._database_url, connect_timeout=5) as connection:
+            connection.isolation_level = IsolationLevel.REPEATABLE_READ
+            connection.read_only = True
+            pages = connection.execute(
+                "SELECT url, check_started, check_applied FROM rtc_document_pages ORDER BY url"
+            ).fetchall()
+            quotes = connection.execute("""
+                SELECT q.key, q.url, q.quote, p.verified_at
+                FROM rtc_document_quotes q JOIN rtc_document_pages p USING (url)
+                WHERE p.verified_at IS NOT NULL
+                ORDER BY q.url, q.key
+            """).fetchall()
+            passages = connection.execute("""
+                SELECT p.url, p.quote, p.language, p.section, p.heading_terms, p.body_terms, pg.verified_at
+                FROM rtc_document_passages p JOIN rtc_document_pages pg USING (url)
+                WHERE pg.verified_at IS NOT NULL AND p.url = ANY(%s)
+                ORDER BY p.url, p.ordinal
+            """, (self._sources,)).fetchall()
+
+        sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = sqlite_path.with_name(f".{sqlite_path.name}.{uuid4().hex}.tmp")
+        try:
+            with closing(sqlite3.connect(temp_path)) as target:
+                with target:
+                    target.execute("""
+                        CREATE TABLE passages (
+                            key TEXT NOT NULL,
+                            url TEXT NOT NULL,
+                            quote TEXT NOT NULL,
+                            verified_at TEXT NOT NULL,
+                            PRIMARY KEY (key, url)
+                        )
+                    """)
+                    target.execute("""
+                        CREATE TABLE reading_checks (
+                            url TEXT PRIMARY KEY,
+                            started INTEGER NOT NULL,
+                            applied INTEGER NOT NULL
+                        )
+                    """)
+                    create_index(target)
+                    target.executemany("INSERT INTO reading_checks (url, started, applied) VALUES (?, ?, ?)", pages)
+                    target.executemany(
+                        "INSERT INTO passages (key, url, quote, verified_at) VALUES (?, ?, ?, ?)",
+                        [(key, url, quote, verified_at.isoformat()) for key, url, quote, verified_at in quotes],
+                    )
+                    for url, quote, language, section, h_terms, b_terms, verified_at in passages:
+                        row = target.execute(
+                            "INSERT INTO document_passages (url, quote, checked_at, language, section) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (url, quote, verified_at.isoformat(), language, section),
+                        )
+                        target.execute(
+                            "INSERT INTO document_terms (rowid, headings, terms) VALUES (?, ?, ?)",
+                            (row.lastrowid, " ".join(h_terms), " ".join(b_terms)),
+                        )
+            for suffix in ("-wal", "-shm"):
+                wal = sqlite_path.with_name(sqlite_path.name + suffix)
+                if wal.exists():
+                    wal.unlink()
+            temp_path.replace(sqlite_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink()
+        return len(quotes), len(passages)

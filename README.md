@@ -66,23 +66,29 @@ Refresh the curated index manually from the official reading pages. Repeat impor
 
 Run `python -m tests.evaluate_document_search --index .rtc-docs/passages.sqlite3` after importing the Web corpus. The baseline checks the five existing questions and six new questions adapted from official Web FAQs and guides. FAQ cases report the exact evidence rank in the first 12 results, and distinguish missing documents, missing text, version exclusions and ranking misses. The offscreen-video case also checks that 5.4.0 instructions cannot reach a 5.3.x query. Add `--live-answers` with a configured key to print actual answers, citations, abstentions, and timing for review. Run `test_customer_docs.py` for output validation and support fallback.
 
-### Verify PostgreSQL document search with UserSig
+### Share TRTC documents and citation checks in PostgreSQL
 
-In an isolated development database, set `DATABASE_URL`, `RTC_TRTC_RAG=1`, and `RTC_TRTC_DOC_BACKEND=postgres` in `.env`. Set `OPENAI_API_KEY` and the model to try a generated reply in the browser. Run the importer from the repository root in WSL Ubuntu or Linux.
+For multi-instance deployments, set `DATABASE_URL`, `RTC_TRTC_RAG=1`, and `RTC_TRTC_DOC_BACKEND=postgres` in `.env`. Optionally set `RTC_TRTC_CANDIDATE_LIMIT` (default `96`; raise to `192` as the corpus approaches 1,000 sections). Run the importer from the repository root in WSL Ubuntu or Linux:
 
 ```bash
 .venv/bin/python -m api.trtc_documents
 ```
 
-The importer creates the PostgreSQL document tables and loads the approved UserSig and Web Demo pages in Chinese and English. Run it again to refresh the same pages. The searchable pilot uses PostgreSQL full-text candidates, BM25 reranking, and PostgreSQL citation verification. The predefined document replies continue to use their existing storage during this pilot.
+The importer creates the PostgreSQL document tables and loads both curated TRTC passages and all approved Web SDK reading pages in Chinese and English, without reading or creating a local SQLite file. PostgreSQL filters source and SDK version eligibility, retrieves bounded full-text candidates, and reranks them with BM25 statistics cached per corpus revision. At publication time, citation eligibility is checked inside the ticket write transaction (`FOR SHARE` on `rtc_document_pages`) so any 404, 410, or deleted quote committed by one instance immediately prevents other instances from citing it.
 
-Start the API and web app. Paste the original UserSig question from the [answer comparison](docs/agents/trtc-answer-comparison.md) into the customer entrance. Check that the reply explains the Demo, local debugging, and production signing, with official excerpts visible in both entrances. To verify the workflow without a model key, set `RTC_TEST_DATABASE_URL` to a development database whose role can create isolated schemas, then run:
+**Cutover order:**
+1. Keep existing instances running while importing into PostgreSQL (`RTC_TRTC_DOC_BACKEND=postgres .venv/bin/python -m api.trtc_documents`).
+2. Verify retrieval and live-model answers against PostgreSQL (`.venv/bin/python -m tests.evaluate_document_search --backend postgres --include-holdouts --live-answers`).
+3. Set `RTC_TRTC_DOC_BACKEND=postgres` across API instances and perform a rolling restart.
+4. Smoke-test a customer ticket in both entrances (for example, the two-turn UserSig flow in [answer comparison](docs/agents/trtc-answer-comparison.md)).
 
-```bash
-.venv/bin/python -m unittest tests.test_postgres.PostgresInboxTest.test_customer_and_support_see_usersig_evidence_imported_into_postgres
-```
-
-The test uses real PostgreSQL, controlled official pages, and a fixed model response. It checks that a quote removed before publication sends the original ticket to support.
+**Safe rollback to SQLite:**
+1. Export PostgreSQL's current valid quotes and passages to each instance's SQLite index path so citations revoked in PostgreSQL cannot be revived from an older on-disk SQLite cache, while preserving original `verified_at` 48-hour windows:
+   ```bash
+   .venv/bin/python -m api.trtc_documents --export-sqlite .rtc-docs/passages.sqlite3
+   ```
+   (If PostgreSQL itself is unreachable, delete stale `.rtc-docs/passages.sqlite3` files first and reimport directly from live official pages with `RTC_TRTC_DOC_BACKEND=sqlite .venv/bin/python -m api.trtc_documents --web-corpus`.)
+2. Switch `RTC_TRTC_DOC_BACKEND=sqlite` (keeping `DATABASE_URL` set so tickets, conversations, handoffs, and already-published replies remain in PostgreSQL) and restart API instances.
 
 ## Walk through the three tickets
 
