@@ -4,8 +4,10 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from math import log
+from threading import Lock
 
 from psycopg import Connection, IsolationLevel, connect
 
@@ -15,11 +17,19 @@ from api.document_search import (
 )
 
 
-_PILOT_CANDIDATE_LIMIT = 96
+DEFAULT_CANDIDATE_LIMIT = 96
 _ELIGIBLE_VERSION = "(minimum_version IS NULL OR minimum_version <= %s::integer[])"
 _PUBLICATION_CONNECTION: ContextVar[tuple[str, Connection] | None] = ContextVar(
     "rtc_publication_connection", default=None,
 )
+
+
+@dataclass(frozen=True)
+class _CorpusStats:
+    revision: int
+    total: int
+    average_length: float
+    doc_frequencies: Mapping[str, int]
 
 
 @contextmanager
@@ -53,11 +63,29 @@ def _bm25(heading: list[str], body: list[str], idf: dict[str, float], average_le
 
 
 class PostgresDocumentIndex:
-    def __init__(self, database_url: str, sources: Sequence[str], rules: Sequence[SectionVersion]) -> None:
+    def __init__(
+        self, database_url: str, sources: Sequence[str], rules: Sequence[SectionVersion],
+        *, candidate_limit: int = DEFAULT_CANDIDATE_LIMIT,
+    ) -> None:
+        if candidate_limit < 1:
+            raise ValueError("candidate_limit must be at least 1.")
         self._database_url = database_url
         self._sources = list(sources)
         self._rules = tuple(rules)
+        self._candidate_limit = candidate_limit
         self._initialized = False
+        self._stats_lock = Lock()
+        self._stats_cache: _CorpusStats | None = None
+        self.stats_loads = 0
+
+    @property
+    def candidate_limit(self) -> int:
+        return self._candidate_limit
+
+    @property
+    def cached_revision(self) -> int | None:
+        with self._stats_lock:
+            return None if self._stats_cache is None else self._stats_cache.revision
 
     def _ready(self) -> None:
         if not self._initialized:
@@ -98,6 +126,12 @@ class PostgresDocumentIndex:
                     url text NOT NULL REFERENCES rtc_document_pages(url),
                     quote text NOT NULL,
                     PRIMARY KEY (key, url)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS rtc_document_revisions (
+                    id integer PRIMARY KEY CHECK (id = 1),
+                    revision bigint NOT NULL
                 )
             """)
         self._initialized = True
@@ -155,6 +189,10 @@ class PostgresDocumentIndex:
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::tsvector)
                 """, rows)
                 cursor.executemany("INSERT INTO rtc_document_quotes (key, url, quote) VALUES (%s, %s, %s)", kept)
+            connection.execute("""
+                INSERT INTO rtc_document_revisions (id, revision) VALUES (1, 1)
+                ON CONFLICT (id) DO UPDATE SET revision = rtc_document_revisions.revision + 1
+            """)
 
     def count(self) -> int:
         self._ready()
@@ -200,19 +238,45 @@ class PostgresDocumentIndex:
             """, (key, url, quote, verified_after)).fetchone()
         return row is not None
 
-    def search(
+    def _corpus_stats(self, connection: Connection, revision: int) -> _CorpusStats:
+        with self._stats_lock:
+            if self._stats_cache is not None and self._stats_cache.revision == revision:
+                return self._stats_cache
+        rows = connection.execute(
+            "SELECT heading_terms, body_terms FROM rtc_document_passages WHERE url = ANY(%s)",
+            (self._sources,),
+        ).fetchall()
+        total = len(rows)
+        average = sum(len(heading) + len(body) for heading, body in rows) / total if total else 0.0
+        frequencies: Counter[str] = Counter()
+        for heading, body in rows:
+            frequencies.update(set(heading) | set(body))
+        stats = _CorpusStats(revision=revision, total=total, average_length=average, doc_frequencies=dict(frequencies))
+        with self._stats_lock:
+            self.stats_loads += 1
+            if self._stats_cache is None or revision >= self._stats_cache.revision:
+                self._stats_cache = stats
+        return stats
+
+    def search_with_candidates(
         self, latest: str, previous: str, language: str, *, version: SdkVersion | None = None,
-        restrict_versions: bool = True, limit: int = 12,
-    ) -> list[SearchExcerpt]:
+        restrict_versions: bool = True, limit: int = 12, candidate_limit: int | None = None,
+    ) -> tuple[list[SearchExcerpt], list[SearchExcerpt]]:
         terms = query_terms(latest)
         if not terms or not self._sources:
-            return []
+            return [], []
+        cap = self._candidate_limit if candidate_limit is None else candidate_limit
+        if cap < 1:
+            return [], []
         self._ready()
         expression = " | ".join(f"'{term}'" for term in terms)
         with connect(self._database_url, connect_timeout=5) as connection:
-            # Candidates and BM25 statistics must describe the same committed corpus.
+            # Candidates and BM25 statistics must describe the same committed corpus revision.
             connection.isolation_level = IsolationLevel.REPEATABLE_READ
             connection.read_only = True
+            revision, = connection.execute(
+                "SELECT COALESCE((SELECT revision FROM rtc_document_revisions WHERE id = 1), 0)"
+            ).fetchone()
             candidates = connection.execute(f"""
                 SELECT url, quote, section, language, ordinal, heading_terms, body_terms
                 FROM rtc_document_passages CROSS JOIN (SELECT %s::tsquery AS needle) AS query
@@ -221,28 +285,62 @@ class PostgresDocumentIndex:
                     url COLLATE "C", ordinal
                 LIMIT %s
             """, (expression, self._sources, restrict_versions, list(version) if version else None,
-                  _PILOT_CANDIDATE_LIMIT)).fetchall()
+                  cap)).fetchall()
             if not candidates:
-                return []
-            total, average = connection.execute("""
-                SELECT count(*), avg(cardinality(heading_terms) + cardinality(body_terms))::float8
-                FROM rtc_document_passages WHERE url = ANY(%s)
-            """, (self._sources,)).fetchone()
-            frequencies = connection.execute("""
-                SELECT term, (SELECT count(*) FROM rtc_document_passages
-                    WHERE url = ANY(%s) AND search_vector @@ quote_literal(term)::tsquery)
-                FROM unnest(%s::text[]) AS terms(term)
-            """, (self._sources, terms)).fetchall()
-        idf = {term: max(1e-6, log((total - count + 0.5) / (count + 0.5))) for term, count in frequencies}
-        if not average:
-            return []
-        scored = [(url, quote, section, lang, _bm25(heading, body, idf, average), ordinal)
+                return [], []
+            stats = self._corpus_stats(connection, revision)
+        if not stats.average_length:
+            return [], []
+        idf = {
+            term: max(1e-6, log((stats.total - stats.doc_frequencies.get(term, 0) + 0.5)
+                                / (stats.doc_frequencies.get(term, 0) + 0.5)))
+            for term in terms
+        }
+        raw_excerpts = [SearchExcerpt(url, quote, section) for url, quote, section, *_ in candidates]
+        scored = [(url, quote, section, lang, _bm25(heading, body, idf, stats.average_length), ordinal)
                   for url, quote, section, lang, ordinal, heading, body in candidates]
         scored.sort(key=lambda row: (-row[4], row[0], row[5]))
-        return rank_excerpts(
+        ranked = rank_excerpts(
             [(url, quote, section, lang, score) for url, quote, section, lang, score, _ in scored],
             latest, previous, language, limit,
         )
+        return raw_excerpts, ranked
+
+    def search(
+        self, latest: str, previous: str, language: str, *, version: SdkVersion | None = None,
+        restrict_versions: bool = True, limit: int = 12, candidate_limit: int | None = None,
+    ) -> list[SearchExcerpt]:
+        return self.search_with_candidates(
+            latest, previous, language, version=version, restrict_versions=restrict_versions,
+            limit=limit, candidate_limit=candidate_limit,
+        )[1]
+
+    def diagnose_miss(
+        self, urls: Sequence[str], quote: str, version: SdkVersion | None, candidates: Sequence[SearchExcerpt],
+    ) -> str:
+        self._ready()
+        allowed = [url for url in urls if url in self._sources] if urls else list(self._sources)
+        if any(item.url in allowed and quote in item.text for item in candidates):
+            return "outside top 12"
+        with connect(self._database_url, connect_timeout=5) as connection:
+            if allowed and connection.execute(f"""
+                SELECT 1 FROM rtc_document_passages
+                WHERE url = ANY(%s) AND strpos(quote, %s) > 0 AND {_ELIGIBLE_VERSION}
+                LIMIT 1
+            """, (allowed, quote, list(version) if version else None)).fetchone():
+                return "outside candidate cap"
+            if allowed and connection.execute("""
+                SELECT 1 FROM rtc_document_passages
+                WHERE url = ANY(%s) AND strpos(quote, %s) > 0
+                LIMIT 1
+            """, (allowed, quote)).fetchone():
+                return "excluded by SDK version"
+            probe = list(urls) if urls else list(self._sources)
+            if probe and connection.execute(
+                "SELECT 1 FROM rtc_document_passages WHERE url = ANY(%s) LIMIT 1", (probe,),
+            ).fetchone():
+                return "source indexed, expected text absent"
+        return "source not indexed"
 
     def verifies(
         self, citations: Sequence[tuple[str, str]], version: SdkVersion | None, verified_after: datetime,

@@ -145,14 +145,15 @@ def chunk_sections(sections: Sequence[tuple[str, list[str]]]) -> list[tuple[str,
     return [(heading, quote) for heading, quote in rows if len(quote) <= _CHUNK_SIZE * 2]
 
 
-def search(
+def search_with_candidates(
     connection: sqlite3.Connection, latest: str, previous: str, language: str, *,
     sources: Sequence[str], version: SdkVersion | None = None, section_versions: Sequence[SectionVersion] = (),
-    limit: int = 12,
-) -> list[SearchExcerpt]:
+    limit: int = 12, candidate_limit: int | None = None,
+) -> tuple[list[SearchExcerpt], list[SearchExcerpt]]:
     terms = query_terms(latest)
     if not terms or not sources:
-        return []
+        return [], []
+    cap = limit * 8 if candidate_limit is None else candidate_limit
     expression = " OR ".join(f'"{term}"' for term in terms)
     placeholders = ", ".join("?" for _ in sources)
     rows = connection.execute(f"""
@@ -160,8 +161,36 @@ def search(
         FROM document_terms JOIN document_passages ON document_passages.id = document_terms.rowid
         WHERE document_terms MATCH ? AND url IN ({placeholders}) AND {_SECTION_ELIGIBLE}
         ORDER BY 5 DESC, url, id LIMIT ?
-    """, (expression, *sources, _excluded_sections(version, section_versions), limit * 8)).fetchall()
-    return rank_excerpts(rows, latest, previous, language, limit)
+    """, (expression, *sources, _excluded_sections(version, section_versions), cap)).fetchall()
+    candidates = [SearchExcerpt(url, quote, section) for url, quote, section, _, _ in rows]
+    return candidates, rank_excerpts(rows, latest, previous, language, limit)
+
+
+def search(
+    connection: sqlite3.Connection, latest: str, previous: str, language: str, *,
+    sources: Sequence[str], version: SdkVersion | None = None, section_versions: Sequence[SectionVersion] = (),
+    limit: int = 12, candidate_limit: int | None = None,
+) -> list[SearchExcerpt]:
+    return search_with_candidates(
+        connection, latest, previous, language, sources=sources, version=version,
+        section_versions=section_versions, limit=limit, candidate_limit=candidate_limit,
+    )[1]
+
+
+def diagnose_miss(
+    connection: sqlite3.Connection, urls: Sequence[str], quote: str, version: SdkVersion | None,
+    rules: Sequence[SectionVersion], sources: Sequence[str], candidates: Sequence[SearchExcerpt],
+) -> str:
+    allowed = tuple(urls) if urls else tuple(sources)
+    if any(item.url in allowed and quote in item.text for item in candidates):
+        return "outside top 12"
+    if any(verified_at(connection, url, quote, version, rules) for url in allowed):
+        return "outside candidate cap"
+    if any(verified_at(connection, url, quote, None, ()) for url in allowed):
+        return "excluded by SDK version"
+    if any(connection.execute("SELECT 1 FROM document_passages WHERE url = ?", (url,)).fetchone() for url in allowed):
+        return "source indexed, expected text absent"
+    return "source not indexed"
 
 
 def rank_excerpts(
