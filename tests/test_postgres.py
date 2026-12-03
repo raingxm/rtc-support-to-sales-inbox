@@ -24,7 +24,7 @@ from api.inbox import (
 from api.postgres import PostgresTicketStore
 from api.main import create_app
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
-from api.postgres_documents import PostgresDocumentIndex
+from api.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
 from api.trtc_documents import ReadingPage, TrtcDocuments, configured_documents
 from tests.evaluate_document_search import USER_SIG
 from tests.trtc_pilot_cases import CASES as PILOT_CASES
@@ -562,6 +562,87 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 await asyncio.sleep(.02)
         self.assertIsNone(view_2.replies[0].citation)
         self.assertEqual(inbox_2.get(ticket_2.id, _SUPPORT).pending.reason, "documentation-unopened")
+
+    def test_postgres_caches_bm25_statistics_by_corpus_revision_and_diagnoses_misses(self):
+        url_a = "https://trtc.io/document/59655"
+        url_b = "https://trtc.io/document/59665"
+        unindexed_url = "https://trtc.io/document/59666"
+        rules = (SectionVersion(url_b, "Visible Only", (5, 4, 0)),)
+        at = datetime(2026, 12, 3, tzinfo=timezone.utc)
+
+        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_CANDIDATE_LIMIT": "64"}):
+            configured = configured_documents(database_url=self.dsn)
+            self.assertEqual(configured._postgres.candidate_limit, 64)
+        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_CANDIDATE_LIMIT": "0"}):
+            with self.assertRaises(ValueError):
+                configured_documents(database_url=self.dsn)
+
+        index = PostgresDocumentIndex(self.dsn, (url_a, url_b, unindexed_url), rules)
+        self.assertEqual(index.candidate_limit, DEFAULT_CANDIDATE_LIMIT)
+        index.initialize()
+        index.replace_page(
+            url_a, index.begin_check(url_a),
+            [
+                ("Error Reference", ["Error -3301 means room entry failed in native SDK."]),
+                ("Port Notes", ["Local port 3301 is used by the development server."]),
+                ("Extra 1", [" Monitor network quality callback metrics in Web SDK."]),
+                ("Extra 2", [" Check network quality uplink and downlink values."]),
+            ],
+            at, importing=True,
+        )
+        index.replace_page(
+            url_b, index.begin_check(url_b),
+            [("Visible Only", ["Enable receiveWhenViewVisible in SDK 5.4.0 or later."])],
+            at, importing=True,
+        )
+
+        # Signed error code -3301 and unsigned 3301 do not match each other.
+        neg_results = index.search("Why did I get -3301?", "", "en")
+        pos_results = index.search("What uses 3301?", "", "en")
+        self.assertEqual([item.section for item in neg_results], ["Error Reference"])
+        self.assertEqual([item.section for item in pos_results], ["Port Notes"])
+        self.assertEqual(index.stats_loads, 1)
+        first_revision = index.cached_revision
+        self.assertIsNotNone(first_revision)
+
+        # Subsequent searches on an unchanged corpus reuse the cached revision statistics.
+        index.search("network quality", "", "en")
+        self.assertEqual(index.stats_loads, 1)
+        self.assertEqual(index.cached_revision, first_revision)
+
+        # Refreshing a page increments corpus revision and reloads BM25 statistics once for the new snapshot.
+        index.replace_page(
+            url_a, index.begin_check(url_a),
+            [
+                ("Error Reference", ["Error -3301 means room entry failed in native SDK."]),
+                ("Port Notes", ["Local port 3301 is used by the development server."]),
+                ("Extra 1", [" Monitor network quality callback metrics in Web SDK."]),
+                ("Extra 2", [" Check network quality uplink and downlink values."]),
+                ("Extra 3", [" Inspect network quality status during screen share."]),
+            ],
+            at, importing=True,
+        )
+        index.search("network quality", "", "en")
+        self.assertEqual(index.stats_loads, 2)
+        self.assertGreater(index.cached_revision, first_revision)
+
+        # Five-way miss diagnostics distinguish unindexed, absent text, version exclusion, candidate cap and top-k.
+        self.assertEqual(index.diagnose_miss((unindexed_url,), "anything", (5, 4, 0), ()), "source not indexed")
+        self.assertEqual(index.diagnose_miss((url_a,), "nonexistent phrase", (5, 4, 0), ()), "source indexed, expected text absent")
+        self.assertEqual(
+            index.diagnose_miss((url_b,), "receiveWhenViewVisible", (5, 3, 0), ()),
+            "excluded by SDK version",
+        )
+        capped_cands, _ = index.search_with_candidates("network quality", "", "en", candidate_limit=1)
+        self.assertEqual(len(capped_cands), 1)
+        missing_quote = next(
+            q for q in ("callback metrics", "uplink and downlink", "during screen share")
+            if q not in capped_cands[0].text
+        )
+        self.assertEqual(index.diagnose_miss((url_a,), missing_quote, None, capped_cands), "outside candidate cap")
+        all_cands, top_one = index.search_with_candidates("network quality", "", "en", limit=1, candidate_limit=10)
+        low_quote = next(item.text for item in all_cands if item not in top_one)
+        self.assertEqual(index.diagnose_miss((url_a,), low_quote, None, all_cands), "outside top 12")
 
     def assert_event(self, response, name):
         frame = response.readline() + response.readline() + response.readline()

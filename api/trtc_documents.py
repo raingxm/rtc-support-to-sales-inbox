@@ -22,7 +22,7 @@ from psycopg import Error as PostgresError
 from api.document_search import SearchExcerpt, SdkVersion, SectionVersion, create_index, replace_page, search, verified_at, web_corpus
 from api.inbox import AnalysisFailed, Citation, Clarification, DocumentationPage
 from api.model_analyzer import DocumentAnswer
-from api.postgres_documents import PostgresDocumentIndex
+from api.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
 from api.trtc_topics import PASSAGES, candidates, clarification, is_chinese, web_corpus_applies, web_sdk_version, web_version_reply
 
 
@@ -439,12 +439,21 @@ def _document_backend() -> str:
     return backend
 
 
+def _candidate_limit() -> int:
+    raw = os.getenv("RTC_TRTC_CANDIDATE_LIMIT", "").strip()
+    if not raw:
+        return DEFAULT_CANDIDATE_LIMIT
+    if not raw.isdigit() or int(raw) < 1:
+        raise ValueError("RTC_TRTC_CANDIDATE_LIMIT must be a positive integer.")
+    return int(raw)
+
+
 def _postgres_index(
     database_url: str, sources: Sequence[str], rules: Sequence[SectionVersion],
 ) -> PostgresDocumentIndex:
     if not database_url:
         raise ValueError("DATABASE_URL is required for the PostgreSQL document backend.")
-    return PostgresDocumentIndex(database_url, sources, rules)
+    return PostgresDocumentIndex(database_url, sources, rules, candidate_limit=_candidate_limit())
 
 
 def main() -> None:
