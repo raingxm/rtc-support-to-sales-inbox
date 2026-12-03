@@ -32,7 +32,7 @@ class SectionVersion:
         return self.url == url and self.heading in section.split(_HEADING_SEPARATOR)
 
 
-def web_corpus(*, postgres: bool = False) -> tuple[tuple[str, ...], tuple[SectionVersion, ...]]:
+def web_corpus() -> tuple[tuple[str, ...], tuple[SectionVersion, ...]]:
     with Path(__file__).with_name("trtc_web_sources.json").open(encoding="utf-8") as source:
         manifest = json.load(source)
     urls = tuple(manifest["pages"])
@@ -46,11 +46,6 @@ def web_corpus(*, postgres: bool = False) -> tuple[tuple[str, ...], tuple[Sectio
             raise ValueError("Section versions must name an approved page, heading and three-part SDK version.")
         major, minor, patch = map(int, match.groups())
         versions.append(SectionVersion(item["url"], item["heading"], (major, minor, patch)))
-    if postgres:
-        pilot = tuple(manifest["postgres_pilot_pages"])
-        if not set(pilot) <= set(urls):
-            raise ValueError("The PostgreSQL pilot must use approved official reading pages.")
-        return pilot, tuple(rule for rule in versions if rule.url in pilot)
     return urls, tuple(versions)
 
 
