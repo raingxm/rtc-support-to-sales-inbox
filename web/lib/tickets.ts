@@ -40,11 +40,22 @@ const replySchema = z.object({
 });
 export type Reply = z.infer<typeof replySchema>;
 
+const operationSchema = z.object({
+  kind: z.enum(["takeover", "hand-back", "confirm", "withdraw"]),
+  actor: z.string().min(1),
+  at: z.string().min(1),
+  engineer: ownerSchema.nullable(),
+});
+export type Operation = z.infer<typeof operationSchema>;
+
 const ticketSchema = z.object({
   id: z.string(),
   title: z.string(),
   customer: z.string(),
-  messages: z.array(z.object({ body: z.string() })).min(1),
+  messages: z.array(z.object({
+    body: z.string(),
+    spoken_at: z.string().nullable().optional(),
+  })).min(1),
   status: z.literal("open"),
   origin: z.enum(["sample", "live"]),
   triage: triageSchema.nullable(),
@@ -60,6 +71,7 @@ const ticketSchema = z.object({
     waiting_seconds: z.int().nonnegative(),
   }).nullable(),
   replies: z.array(replySchema),
+  operations: z.array(operationSchema),
 });
 
 const ticketListSchema = z.array(ticketSchema);

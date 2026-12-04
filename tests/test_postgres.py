@@ -922,9 +922,21 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertNotIn("Avery Quinn", customer.model_dump_json())
         self.assertNotIn("Maya Chen", customer.model_dump_json())
         self.assertNotIn("taken_over", customer.model_dump())
+        self.assertNotIn("operations", customer.model_dump())
 
         kept = self.open_inbox().get(ticket.id, _SUPPORT)
         self.assertEqual(kept, handed)
+        assert kept is not None
+        self.assertEqual(
+            [(operation.kind, operation.actor, operation.engineer) for operation in kept.operations],
+            [
+                ("confirm", _SUPPORT.name, "Maya Chen"),
+                ("withdraw", "Avery Quinn", None),
+                ("confirm", _SUPPORT.name, "Jordan Lee"),
+                ("takeover", _SUPPORT.name, None),
+                ("hand-back", "Avery Quinn", None),
+            ],
+        )
 
     async def test_reopening_keeps_a_timed_out_ticket_its_wait_and_a_signed_reply(self) -> None:
         class Hanging:

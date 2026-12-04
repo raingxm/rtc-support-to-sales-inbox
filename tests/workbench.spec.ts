@@ -3,9 +3,9 @@ import { expect, test, type APIRequestContext, type Page, type Request, type Rou
 
 const supportHeaders = { Authorization: "Bearer playwright-support-token" };
 
-async function signIn(page: Page) {
+async function signIn(page: Page, token = "playwright-support-token") {
   await page.goto("/");
-  await page.getByLabel("Access token").fill("playwright-support-token");
+  await page.getByLabel("Access token").fill(token);
   const tickets = page.waitForResponse((response) =>
     new URL(response.url()).pathname === "/api/tickets" && response.ok(),
   );
@@ -99,7 +99,8 @@ test("routes three RTC tickets and keeps support open after a confirmed handoff"
   await page.getByLabel("Reply to the customer").fill("I'll check the recording time.");
   await page.getByRole("button", { name: "Send reply" }).click();
   await expect(page.getByRole("heading", { name: "Riley Cho" })).toBeVisible();
-  await expect(page.getByText("With support", { exact: true })).toBeVisible();
+  await expect(page.locator(".conversation .message p").first()).toContainText("Recordings occasionally fail");
+  await expect(page.getByText("With support", { exact: true })).toHaveCount(2);
   await expect(page.getByText(/taken over by/i)).toHaveCount(0);
   await page.getByRole("button", { name: "Hand back" }).click();
   await expect(page.getByText("Handed back by Riley Cho", { exact: true })).toBeVisible();
@@ -185,7 +186,7 @@ test("customer and support show the same conversation", async ({ page, request }
   await signIn(support);
   await support.getByRole("button", { name: /Lumen Field/ }).click();
   await expect(support.locator(".detail")).toContainText("Lumen Field");
-  await expect(support.locator(".message p")).toHaveText([first, second, fallback, fallback]);
+  await expect(support.locator(".message p")).toHaveText([first, fallback, second, fallback]);
   await expect(support.locator(".detail").getByText("No documentation page")).toBeVisible();
   const hasOverflow = await support.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(hasOverflow).toBe(false);
@@ -569,7 +570,9 @@ for (const turn of ["normal", "late", "draft"] as const) {
 
     const customer = await (await request.get(ticketPath)).json();
     expect(customer.title).toBe("We want to launch a pilot next month.");
-    for (const field of ["triage", "handoff", "reply_draft", "pending", "pending_reason", "taken_over", "reply_revision"]) {
+    for (const field of [
+      "triage", "handoff", "reply_draft", "pending", "pending_reason", "taken_over", "reply_revision", "operations",
+    ]) {
       expect(customer).not.toHaveProperty(field);
     }
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("We want to launch a pilot next month.");
@@ -636,4 +639,154 @@ test("shares every retrieved citation between the customer and support entrances
   } finally {
     await support.close();
   }
+});
+
+test("two support people hand a pending ticket back to a system reply", async ({ page, browser }) => {
+  await signIn(page);
+  const customer = await page.context().newPage();
+  await customer.goto("/customer");
+  await customer.getByLabel("Your name").fill("Northline Broadcast");
+  await customer.getByLabel("Your message").fill("Do you support a private recording cluster?");
+  await customer.getByRole("button", { name: "Open ticket" }).click();
+  await expect(customer.locator(".message.desk p")).toHaveText("I can't answer this.", { timeout: 15000 });
+
+  const item = page.getByRole("button", { name: /Northline Broadcast/ });
+  await expect(item).toContainText("No documentation page", { timeout: 10000 });
+  await item.click();
+  await page.getByLabel("Reply to the customer").fill("I'll look at the recording cluster.");
+  await page.getByRole("button", { name: "Send reply" }).click();
+  await expect(item).toContainText("With support");
+  await expect(page.getByRole("heading", { name: "Riley Cho" })).toBeVisible();
+
+  const sam = await browser.newPage({ baseURL: new URL(page.url()).origin });
+  try {
+    await signIn(sam, "playwright-sam-token");
+    await sam.getByRole("button", { name: /Northline Broadcast/ }).click();
+    await sam.getByLabel("Reply to the customer").fill("The next check is on the room ID.");
+    await sam.getByRole("button", { name: "Send reply" }).click();
+    await expect(sam.getByRole("heading", { name: "Sam Adeyemi" })).toBeVisible();
+    await sam.getByRole("button", { name: "Hand back" }).click();
+    await expect(sam.getByText("Handed back by Sam Adeyemi", { exact: true })).toBeVisible();
+  } finally {
+    await sam.close();
+  }
+
+  await expect(page.getByText("Handed back by Sam Adeyemi", { exact: true })).toBeVisible();
+  const activity = page.getByRole("region", { name: "Support activity" });
+  await expect(activity.getByRole("listitem")).toContainText([
+    "Took over · Riley Cho",
+    "Handed back · Sam Adeyemi",
+  ]);
+  await expect(page.locator(".conversation .message p")).toHaveText([
+    "Do you support a private recording cluster?",
+    "I can't answer this.",
+    "I'll look at the recording cluster.",
+    "The next check is on the room ID.",
+  ]);
+
+  await customer.getByLabel("Add a message").fill("Which parameters does TRTC Web SDK v5 need to join a room?");
+  await customer.getByRole("button", { name: "Send message" }).click();
+  await expect(customer.getByRole("link", { name: /Official TRTC documentation/ }))
+    .toHaveAttribute("href", "https://trtc.io/document/48424", { timeout: 20000 });
+  await expect(customer.getByText("Support activity")).toHaveCount(0);
+  await expect(customer.getByText("Took over")).toHaveCount(0);
+  await expect(customer.getByText("Handed back")).toHaveCount(0);
+});
+
+test("a confirmed handoff stays visible when the ticket needs a person again", async ({ page, request }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /RTC-1040|Cedarline Media/ }).click();
+
+  const customer = await page.context().newPage();
+  await customer.goto("/customer");
+  await customer.getByLabel("Your name").fill("Harborline Return");
+  await customer.getByLabel("Your message").fill(
+    "We want to launch a pilot next month. Which parameters does TRTC Web SDK v5 need to join a room?",
+  );
+  await customer.getByRole("button", { name: "Open ticket" }).click();
+  await expect(customer.getByRole("link", { name: /Official TRTC documentation/ }))
+    .toHaveAttribute("href", /trtc\.io\/document\/48424/, { timeout: 20000 });
+
+  const id = new URL(customer.url()).pathname.split("/")[2];
+  await expect.poll(async () => {
+    const ticket = await (await request.get("/api/tickets/" + id, { headers: supportHeaders })).json();
+    return ticket.triage?.kind;
+  }, { timeout: 15000 }).toBe("mixed");
+  expect((await request.post("/api/tickets/" + id + "/handoff", {
+    headers: supportHeaders,
+    data: { owner: "Maya Chen" },
+  })).ok()).toBe(true);
+
+  const item = page.getByRole("button", { name: /Harborline Return/ });
+  await expect(item).toContainText("Handoff assigned", { timeout: 10000 });
+  await expect(item).not.toContainText("No documentation page");
+  await expect(page.getByRole("heading", { name: "Cloud recording availability" })).toBeVisible();
+
+  await customer.getByLabel("Add a message").fill("Do you support a private recording cluster?");
+  await customer.getByRole("button", { name: "Send message" }).click();
+  await expect(customer.locator(".message.desk p").last()).toHaveText("I can't answer this.", { timeout: 15000 });
+  await expect(item).toContainText("Handoff assigned");
+  await expect(item).toContainText(/No documentation page · \d/);
+  await expect(page.getByRole("heading", { name: "Cloud recording availability" })).toBeVisible();
+
+  await page.getByLabel("Queue filter").selectOption({ label: "Needs a person" });
+  await expect(page.getByRole("button", { name: /Cedarline Media/ })).toHaveCount(0);
+  await expect(item).toBeVisible();
+  await item.click();
+  await page.getByLabel("Reply to the customer").fill("I'll stay on this ticket.");
+  await page.getByRole("button", { name: "Send reply" }).click();
+  await expect(page.getByText("Follow-up assigned to Maya Chen", { exact: true })).toBeVisible();
+  await page.getByLabel("Queue filter").selectOption({ label: "All" });
+  await expect(item).toContainText("Handoff assigned");
+  await expect(item).not.toContainText("No documentation page");
+  await expect(page.getByRole("region", { name: "Support activity" })).toContainText("Confirmed handoff");
+  await expect(page.getByRole("region", { name: "Support activity" })).toContainText("Maya Chen");
+  await expect(customer.getByText("I'll stay on this ticket.")).toBeVisible();
+  await expect(customer.getByText("Maya Chen")).toHaveCount(0);
+  await expect(customer.getByText("Support activity")).toHaveCount(0);
+});
+
+test("a late draft during takeover is dropped when the customer speaks again", async ({ page, request }) => {
+  const created = await request.post("/api/customer-tickets", {
+    data: { customer: "Draft Hold", body: "We want to launch a pilot next month." },
+  });
+  expect(created.status()).toBe(201);
+  const { id, credential } = await created.json();
+  const supportPath = "/api/tickets/" + id;
+  const ticketPath = "/api/customer-tickets/" + id + "/" + credential;
+  await expect.poll(async () =>
+    (await (await request.get(supportPath, { headers: supportHeaders })).json()).pending?.reason,
+  { timeout: 15000 }).toBe("documentation-unopened");
+
+  await signIn(page);
+  await page.getByRole("button", { name: /Draft Hold/ }).click();
+  const customer = await page.context().newPage();
+  await customer.goto("/customer/" + id + "/" + credential);
+  const releaseKey = randomUUID();
+  const question = "Which parameters does TRTC Web SDK v5 need to join a room? [release-documents:" + releaseKey + "]";
+  await customer.getByLabel("Add a message").fill(question);
+  await customer.getByRole("button", { name: "Send message" }).click();
+  await expect.poll(async () =>
+    (await (await request.get(supportPath, { headers: supportHeaders })).json()).pending?.reason,
+  { timeout: 15000 }).toBe("stopped-waiting");
+
+  await page.getByLabel("Reply to the customer").fill("I'm looking at the room parameters.");
+  await page.getByRole("button", { name: "Send reply" }).click();
+  await expect(page.getByText("With support", { exact: true }).first()).toBeVisible();
+  expect((await request.post("http://127.0.0.1:8100/__test__/documents/" + releaseKey)).status()).toBe(204);
+  await expect(page.getByText("Suggested draft · Only visible to support")).toBeVisible({ timeout: 15000 });
+  await expect(page.getByLabel("Reply to the customer")).toHaveValue(/trtc\.enterRoom/);
+  await expect(customer.getByText("trtc.enterRoom")).toHaveCount(0);
+
+  await customer.getByLabel("Add a message").fill("The room id is studio-west.");
+  await customer.getByRole("button", { name: "Send message" }).click();
+  await expect(customer.getByText("The room id is studio-west.", { exact: true })).toBeVisible();
+  await expect(customer.getByText("trtc.enterRoom")).toHaveCount(0);
+  await expect(page.getByText("Suggested draft · Only visible to support")).toHaveCount(0, { timeout: 10000 });
+  await expect(page.getByLabel("Reply to the customer")).toHaveValue("");
+  const seen = await (await request.get(ticketPath)).json();
+  expect(seen).not.toHaveProperty("operations");
+  expect(seen).not.toHaveProperty("reply_draft");
+  expect(JSON.stringify(seen)).not.toContain("trtc.enterRoom");
+  await expect(customer.getByText(/Took over|Support activity|Maya Chen/)).toHaveCount(0);
 });

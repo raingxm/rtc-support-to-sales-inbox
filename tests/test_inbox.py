@@ -11,8 +11,8 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from api.inbox import (
-    AnalysisFailed, DocumentationPage, HandbackRejected, Inbox, Letter, NotAuthenticated, QuoteRejected, SAMPLES,
-    SolutionEngineerRejected, SupportPerson, Ticket, TicketNotFound, _Draft, quote_text,
+    AnalysisFailed, DocumentationPage, HandbackRejected, Inbox, Letter, NotAuthenticated, Operation, QuoteRejected,
+    SAMPLES, SolutionEngineerRejected, SupportPerson, Ticket, TicketNotFound, _Draft, quote_text,
 )
 from api.main import _configured_inbox, load_local_env
 from api.model_analyzer import configured_analyzer
@@ -762,6 +762,70 @@ class SignedActTest(TestCase):
         assert support is not None
         self.assertEqual(support.handed_back_by, "Riley Cho")
         self.assertIs(support.taken_over, False)
+
+    def test_support_actions_keep_an_ordered_history_the_customer_never_sees(self):
+        class Clock:
+            def __init__(self) -> None:
+                self.current = datetime(2026, 12, 4, 8, 0, tzinfo=timezone.utc)
+
+            def now(self) -> datetime:
+                return self.current
+
+            def advance(self, seconds: int) -> None:
+                self.current += timedelta(seconds=seconds)
+
+        clock = Clock()
+        inbox = Inbox.open(SAMPLES, clock=clock)
+        opened = inbox.get("RTC-1042", SUPPORT)
+        assert opened is not None
+        self.assertEqual(opened.operations, ())
+
+        confirmed = inbox.confirm_handoff("RTC-1042", "Maya Chen", person=SUPPORT)
+        self.assertEqual(confirmed.replies, opened.replies)
+        clock.advance(30)
+        repeated = inbox.confirm_handoff("RTC-1042", "Jordan Lee", person=SUPPORT)
+        self.assertEqual(repeated.handoff.owner, "Maya Chen")
+        inbox.reply("RTC-1042", "I'll check the recording failure.", person=SUPPORT)
+        clock.advance(30)
+        relay = inbox.reply(
+            "RTC-1042", "I'll take the next step.", person=SupportPerson(name="Avery Quinn"),
+        )
+        clock.advance(30)
+        handed = inbox.hand_back("RTC-1042", person=SupportPerson(name="Avery Quinn"))
+        clock.advance(30)
+        resumed = inbox.reply("RTC-1042", "A new question came in.", person=SUPPORT)
+        clock.advance(30)
+        withdrawn = inbox.withdraw_handoff("RTC-1042", person=SupportPerson(name="Sam Adeyemi"))
+
+        started = datetime(2026, 12, 4, 8, 0, tzinfo=timezone.utc)
+        self.assertEqual(relay.operations, (
+            Operation(kind="confirm", actor="Riley Cho", at=started, engineer="Maya Chen"),
+            Operation(kind="takeover", actor="Riley Cho", at=started + timedelta(seconds=30)),
+        ))
+        self.assertEqual(handed.replies, relay.replies)
+        self.assertIs(resumed.taken_over, True)
+        self.assertEqual(withdrawn.operations, (
+            Operation(kind="confirm", actor="Riley Cho", at=started, engineer="Maya Chen"),
+            Operation(kind="takeover", actor="Riley Cho", at=started + timedelta(seconds=30)),
+            Operation(kind="hand-back", actor="Avery Quinn", at=started + timedelta(seconds=90)),
+            Operation(kind="takeover", actor="Riley Cho", at=started + timedelta(seconds=120)),
+            Operation(kind="withdraw", actor="Sam Adeyemi", at=started + timedelta(seconds=150)),
+        ))
+        customer = inbox.open_customer("RTC-1042", opened.credential)
+        seen = customer.model_dump()
+        self.assertNotIn("operations", seen)
+        text = customer.model_dump_json()
+        self.assertNotIn("Maya Chen", text)
+        self.assertNotIn("Sam Adeyemi", text)
+        self.assertNotIn("hand-back", text)
+        self.assertEqual(
+            [(reply.author, reply.body) for reply in customer.replies],
+            [
+                ("Riley Cho", "I'll check the recording failure."),
+                ("Avery Quinn", "I'll take the next step."),
+                ("Riley Cho", "A new question came in."),
+            ],
+        )
 
 
 class SystemReplySignatureTest(IsolatedAsyncioTestCase):
