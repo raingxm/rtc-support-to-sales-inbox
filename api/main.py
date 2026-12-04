@@ -77,10 +77,7 @@ def _person_for(staff: dict[str, SupportPerson], token: str) -> SupportPerson | 
     return match
 
 
-def _configured_inbox(database_url: str | None = None) -> Inbox:
-    load_local_env()
-    if database_url is None:
-        database_url = os.getenv("DATABASE_URL", "").strip()
+def _configured_inbox(database_url: str) -> Inbox:
     store = PostgresTicketStore(database_url) if database_url else None
     analyzer = configured_analyzer()
     documents = configured_documents(analyzer.answer_from_documents if analyzer else None, database_url=database_url)
@@ -128,9 +125,12 @@ def create_app(
     async def lifespan(app: FastAPI):
         app.state.staff = configured_staff
         dsn = database_url
-        if dsn is None and inbox is None:
-            dsn = os.getenv("DATABASE_URL", "").strip()
-        opened = inbox if inbox is not None else await asyncio.to_thread(_configured_inbox, dsn)
+        if inbox is not None:
+            opened = inbox
+        else:
+            if dsn is None:
+                dsn = os.getenv("DATABASE_URL", "").strip()
+            opened = await asyncio.to_thread(_configured_inbox, dsn)
         opened.use_support_names(person.name for person in configured_staff.values())
         app.state.inbox = opened
         updates = CustomerUpdates(dsn or None)

@@ -14,7 +14,7 @@ from api.inbox import (
     AnalysisFailed, DocumentationPage, HandbackRejected, Inbox, Letter, NotAuthenticated, QuoteRejected, SAMPLES,
     SolutionEngineerRejected, SupportPerson, Ticket, TicketNotFound, _Draft, quote_text,
 )
-from api.main import _configured_inbox, load_local_env
+from api.main import create_app, load_local_env
 from api.model_analyzer import configured_analyzer
 
 
@@ -1685,6 +1685,11 @@ class LocalEnvTest(TestCase):
                 patch("api.main._ENV_FILE", env_file),
                 patch.dict(os.environ, {}, clear=True),
             ):
-                inbox = _configured_inbox()
+                app = create_app()
                 self.assertEqual(os.environ["OPENAI_MODEL"], "from-file")
-                self.assertEqual(len(inbox.list_tickets(SUPPORT)), 3)
+
+                async def open_inbox() -> None:
+                    async with app.router.lifespan_context(app):
+                        self.assertEqual(len(app.state.inbox.list_tickets(SUPPORT)), 3)
+
+                asyncio.run(open_inbox())
