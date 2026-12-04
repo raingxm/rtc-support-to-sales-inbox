@@ -11,7 +11,7 @@ import {
   createHandoff, fetchTicket, handBack as requestHandBack, LetterSubmissionError, listTickets, owners, readWithTimeout,
   ReplyContextChanged, sendReply, signIn, submitLetter,
   withdrawHandoff,
-  supportName, supportToken, SupportSignInRequired, type EvidenceSpan, type Owner, type Ticket,
+  supportName, supportToken, SupportSignInRequired, type EvidenceSpan, type Owner, type Reply, type Ticket,
 } from "../lib/tickets";
 
 const kindLabels = {
@@ -25,6 +25,44 @@ const pendingLabels = {
   "documentation-unopened": "No documentation page",
 };
 
+const activityLabels = {
+  takeover: "Took over",
+  "hand-back": "Handed back",
+  confirm: "Confirmed handoff",
+  withdraw: "Withdrew handoff",
+};
+
+function QueueBadges({ ticket }: { ticket: Ticket }) {
+  const badges: { key: string; className: string; label: string }[] = [];
+  if (ticket.pending) {
+    badges.push({
+      key: "pending",
+      className: "badge pending",
+      label: `${pendingLabels[ticket.pending.reason]} · ${formatWait(ticket.pending.waiting_seconds)}`,
+    });
+  }
+  if (ticket.taken_over) {
+    badges.push({ key: "takeover", className: "badge takeover", label: "With support" });
+  }
+  if (ticket.handoff) {
+    badges.push({ key: "handoff", className: "badge mixed", label: "Handoff assigned" });
+  } else if (ticket.withdrawn_by) {
+    badges.push({ key: "withdrawn", className: "badge withdrawn", label: "Handoff withdrawn" });
+  }
+  if (badges.length === 0) {
+    badges.push({
+      key: "reading",
+      className: "badge " + (ticket.triage?.kind ?? ""),
+      label: ticket.triage ? kindLabels[ticket.triage.kind] : "Open",
+    });
+  }
+  return (
+    <span className="queue-badges">
+      {badges.map((badge) => <span key={badge.key} className={badge.className}>{badge.label}</span>)}
+    </span>
+  );
+}
+
 type InboxState =
   | { status: "loading" }
   | { status: "signed-out" }
@@ -36,14 +74,28 @@ function TicketList({ tickets, selectedId, onSelect }: {
   selectedId: string;
   onSelect: (id: string) => void;
 }) {
+  const [filter, setFilter] = useState<"all" | "pending">("all");
+  const visible = filter === "pending" ? tickets.filter((ticket) => ticket.pending) : tickets;
   return (
     <aside className="queue" aria-labelledby="queue-heading">
       <div className="queue-header">
         <span className="queue-title"><Inbox size={17} /><h2 id="queue-heading">Ticket queue</h2></span>
-        <span className="count">{tickets.length}</span>
+        <span className="queue-tools">
+          <select
+            className="queue-filter"
+            aria-label="Queue filter"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value === "pending" ? "pending" : "all")}
+          >
+            <option value="all">All</option>
+            <option value="pending">Needs a person</option>
+          </select>
+          <span className="count">{visible.length}</span>
+        </span>
       </div>
       <ul className="queue-list">
-        {tickets.map((ticket) => (
+        {visible.length === 0 && <li className="queue-empty">No tickets need a person.</li>}
+        {visible.map((ticket) => (
           <li key={ticket.id}>
             <button
               className="queue-item"
@@ -57,17 +109,7 @@ function TicketList({ tickets, selectedId, onSelect }: {
               </span>
               <strong>{ticket.title}</strong>
               <span className="queue-customer">{ticket.customer}</span>
-              <span className={"badge " + (ticket.pending ? "pending" : ticket.triage?.kind ?? "")}>
-                {ticket.handoff
-                  ? "Handoff assigned"
-                  : ticket.withdrawn_by
-                    ? "Handoff withdrawn"
-                  : ticket.pending
-                    ? pendingLabels[ticket.pending.reason]
-                    : ticket.triage
-                      ? kindLabels[ticket.triage.kind]
-                      : "Open"}
-              </span>
+              <QueueBadges ticket={ticket} />
             </button>
           </li>
         ))}
@@ -279,6 +321,51 @@ function formatWait(seconds: number) {
   return rest === 0 ? `${minutes}m` : `${minutes}m ${rest}s`;
 }
 
+function sentAt(value: string | null | undefined) {
+  if (!value) return null;
+  const time = Date.parse(value);
+  return Number.isNaN(time) ? null : time;
+}
+
+function formatWhen(value: string) {
+  const time = sentAt(value);
+  if (time === null) return value;
+  return new Intl.DateTimeFormat("en", {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  }).format(time);
+}
+
+type ConversationTurn =
+  | { key: string; role: "customer"; index: number; at: number | null; body: string }
+  | { key: string; role: "reply"; index: number; at: number | null; reply: Reply };
+
+function conversationTurns(ticket: Ticket): ConversationTurn[] {
+  const turns: ConversationTurn[] = [
+    ...ticket.messages.map((message, index) => ({
+      key: "message-" + index,
+      role: "customer" as const,
+      index,
+      at: sentAt(message.spoken_at),
+      body: message.body,
+    })),
+    ...ticket.replies.map((reply, index) => ({
+      key: "reply-" + index,
+      role: "reply" as const,
+      index,
+      at: sentAt(reply.sent_at),
+      reply,
+    })),
+  ];
+  return turns.sort((left, right) => {
+    if (left.at !== null && right.at !== null && left.at !== right.at) return left.at - right.at;
+    // A sample message has no spoken time. It happened before any dated reply.
+    if (left.at === null && right.at !== null) return -1;
+    if (left.at !== null && right.at === null) return 1;
+    if (left.role !== right.role) return left.role === "customer" ? -1 : 1;
+    return left.index - right.index;
+  });
+}
+
 function Takeover({ ticket, onUpdated }: {
   ticket: Ticket;
   onUpdated: (ticket: Ticket) => void;
@@ -404,24 +491,31 @@ function TicketDetail({ ticket, onUpdated, headingRef }: {
         </div>
         <h2 id="ticket-heading" ref={headingRef} tabIndex={-1}>{ticket.title}</h2>
         <div className="conversation">
-          {ticket.messages.map((message, index) => {
-            const evidence = triage?.kind === "mixed" ? triage.evidence.filter((span) => span.message === index) : [];
+          {conversationTurns(ticket).map((turn) => {
+            if (turn.role === "reply") {
+              return (
+                <div className="message" key={turn.key}>
+                  <h3 className="eyebrow">{turn.reply.author ?? "Relay Desk"}</h3>
+                  <p>{turn.reply.body}</p>
+                  <ReplyCitations
+                    citation={turn.reply.citation}
+                    additional_citations={turn.reply.additional_citations}
+                  />
+                </div>
+              );
+            }
+            const evidence = triage?.kind === "mixed"
+              ? triage.evidence.filter((span) => span.message === turn.index)
+              : [];
             return (
-              <div className="message" key={index}>
-                <h3 className="eyebrow" id={index === 0 ? "message-heading" : undefined}>
-                  {ticket.messages.length === 1 ? "Customer message" : `Customer message ${index + 1}`}
+              <div className="message" key={turn.key}>
+                <h3 className="eyebrow" id={turn.index === 0 ? "message-heading" : undefined}>
+                  {ticket.messages.length === 1 ? "Customer message" : `Customer message ${turn.index + 1}`}
                 </h3>
-                <p>{triage && evidence.length > 0 ? highlightMessage(Array.from(message.body), evidence) : message.body}</p>
+                <p>{triage && evidence.length > 0 ? highlightMessage(Array.from(turn.body), evidence) : turn.body}</p>
               </div>
             );
-            })}
-          {ticket.replies.map((reply, index) => (
-            <div className="message" key={"reply-" + index}>
-              <h3 className="eyebrow">{reply.author ?? "Relay Desk"}</h3>
-              <p>{reply.body}</p>
-              <ReplyCitations citation={reply.citation} additional_citations={reply.additional_citations} />
-            </div>
-          ))}
+          })}
         </div>
         {ticket.pending && (
           <p className="pending-note">
@@ -430,6 +524,22 @@ function TicketDetail({ ticket, onUpdated, headingRef }: {
           </p>
         )}
         <Takeover ticket={ticket} onUpdated={onUpdated} />
+        {ticket.operations.length > 0 && (
+          <section className="activity" aria-labelledby="activity-heading">
+            <h3 id="activity-heading">Support activity</h3>
+            <ol>
+              {ticket.operations.map((operation, index) => (
+                <li key={operation.kind + operation.at + index}>
+                  <span>
+                    {activityLabels[operation.kind]} · {operation.actor}
+                    {operation.engineer ? ` · ${operation.engineer}` : ""}
+                  </span>
+                  <time dateTime={operation.at}>{formatWhen(operation.at)}</time>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
         <ReplyForm key={ticket.id} ticket={ticket} onUpdated={onUpdated} />
       </section>
 
@@ -538,6 +648,19 @@ function withUpdatedTicket(inbox: InboxState, updated: Ticket): InboxState {
   };
 }
 
+function mergeListedTickets(current: Ticket[], listed: Ticket[], openId: string | undefined) {
+  const local = new Map(current.map((ticket) => [ticket.id, ticket]));
+  return listed.map((remote) => {
+    const existing = local.get(remote.id);
+    if (!existing) return remote;
+    if (existing.reply_revision > remote.reply_revision) return existing;
+    // The open ticket is refreshed on its own. A list response at the same
+    // revision can be older than a draft or pending state already on screen.
+    if (existing.id === openId && existing.reply_revision === remote.reply_revision) return existing;
+    return remote;
+  });
+}
+
 export default function InboxPage() {
   const [inbox, setInbox] = useState<InboxState>({ status: "loading" });
   const [selectedId, setSelectedId] = useState<string>();
@@ -545,6 +668,7 @@ export default function InboxPage() {
   const ticketHeading = useRef<HTMLHeadingElement>(null);
   const addedTicket = useRef<string>(undefined);
   const ticketWrites = useRef(0);
+  const openTicketRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     if (!supportToken()) {
@@ -570,6 +694,7 @@ export default function InboxPage() {
   }
 
   function addTicket(ticket: Ticket) {
+    ticketWrites.current++;
     setInbox((current) => current.status === "ready"
       ? { ...current, tickets: [...current.tickets, ticket] }
       : current,
@@ -585,8 +710,41 @@ export default function InboxPage() {
     }
   }, [selectedId]);
 
+  const ready = inbox.status === "ready";
+
+  useEffect(() => {
+    if (!ready) return;
+    const controller = new AbortController();
+    let timer = 0;
+
+    async function refreshList() {
+      const writes = ticketWrites.current;
+      try {
+        if (document.visibilityState === "hidden") return;
+        const listed = await readWithTimeout(controller.signal, listTickets);
+        if (controller.signal.aborted || writes !== ticketWrites.current) return;
+        setInbox((current) => current.status === "ready"
+          ? { ...current, tickets: mergeListedTickets(current.tickets, listed, openTicketRef.current) }
+          : current);
+      } catch (error) {
+        if (!controller.signal.aborted && error instanceof SupportSignInRequired) {
+          setInbox({ status: "signed-out" });
+        }
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(refreshList, 1500);
+      }
+    }
+
+    timer = window.setTimeout(refreshList, 1500);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [ready]);
+
   const tickets = inbox.status === "ready" ? inbox.tickets : [];
   const selected = tickets.find((ticket) => ticket.id === selectedId) ?? tickets[0];
+  openTicketRef.current = selected?.id;
 
   const openTicketId = selected?.id;
 

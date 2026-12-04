@@ -180,6 +180,19 @@ class Pending(BaseModel):
     waiting_seconds: int = Field(ge=0)
 
 
+OperationKind = Literal["takeover", "hand-back", "confirm", "withdraw"]
+
+
+class Operation(BaseModel):
+    """One signed support action. The customer entrance never receives these."""
+
+    model_config = ConfigDict(frozen=True)
+    kind: OperationKind
+    actor: str = Field(min_length=1)
+    at: datetime
+    engineer: Owner | None = None
+
+
 class CustomerView(BaseModel):
     """What the customer entrance shows: the conversation, never pending work."""
 
@@ -207,6 +220,7 @@ class TicketContent(BaseModel):
     reply_revision: int = 0
     taken_over: bool = False
     handed_back_by: str | None = None
+    operations: tuple[Operation, ...] = ()
 
     @model_validator(mode="before")
     @classmethod
@@ -241,7 +255,10 @@ class Ticket(TicketContent):
             or self.awaiting_reply != previous.awaiting_reply
         )
 
-    def assign_handoff(self, owner: Owner, confirmed_by: str) -> "Ticket":
+    def _record(self, kind: OperationKind, actor: str, at: datetime, engineer: Owner | None = None) -> tuple[Operation, ...]:
+        return (*self.operations, Operation(kind=kind, actor=actor, at=at, engineer=engineer))
+
+    def assign_handoff(self, owner: Owner, confirmed_by: str, at: datetime) -> "Ticket":
         if not isinstance(self.triage, MixedTriage):
             raise HandoffRejected
         if self.handoff is not None:
@@ -250,14 +267,19 @@ class Ticket(TicketContent):
             "handoff": Handoff(owner=owner),
             "confirmed_by": confirmed_by,
             "withdrawn_by": None,
+            "operations": self._record("confirm", confirmed_by, at, owner),
         })
 
-    def withdraw_handoff(self, withdrawn_by: str) -> "Ticket":
+    def withdraw_handoff(self, withdrawn_by: str, at: datetime) -> "Ticket":
         if self.handoff is None:
             raise WithdrawalRejected
-        return self.model_copy(update={"handoff": None, "withdrawn_by": withdrawn_by})
+        return self.model_copy(update={
+            "handoff": None,
+            "withdrawn_by": withdrawn_by,
+            "operations": self._record("withdraw", withdrawn_by, at),
+        })
 
-    def hand_back(self, handed_back_by: str) -> "Ticket":
+    def hand_back(self, handed_back_by: str, at: datetime) -> "Ticket":
         if not self.taken_over:
             raise HandbackRejected
         return self.model_copy(update={
@@ -266,6 +288,7 @@ class Ticket(TicketContent):
             "pending_reason": None,
             "reply_draft": None,
             "reply_revision": self.reply_revision + 1,
+            "operations": self._record("hand-back", handed_back_by, at),
         })
 
     def with_customer_message(self, message: CustomerMessage, *, awaiting_reply: bool = False) -> "Ticket":
@@ -290,6 +313,9 @@ class Ticket(TicketContent):
     def with_support_reply(self, reply: Reply, expected_revision: int | None) -> "Ticket":
         if expected_revision is not None and expected_revision != self.reply_revision:
             raise ReplyContextChanged
+        operations = self.operations
+        if not self.taken_over and reply.author and reply.sent_at is not None:
+            operations = self._record("takeover", reply.author, reply.sent_at)
         return self.model_copy(update={
             "replies": (*self.replies, reply),
             "pending_reason": None,
@@ -297,6 +323,7 @@ class Ticket(TicketContent):
             "awaiting_reply": False,
             "reply_draft": None,
             "reply_revision": self.reply_revision + 1,
+            "operations": operations,
         })
 
     def with_analysis(
@@ -491,9 +518,9 @@ class TicketStore(Protocol):
         self, ticket_id: str, message: CustomerMessage, *, awaiting_reply: bool = False,
     ) -> tuple[Ticket, str | None]: ...
     def drop_last_message(self, saved: Ticket, prior_draft: str | None) -> Ticket: ...
-    def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str) -> Ticket: ...
-    def withdraw_handoff(self, ticket_id: str, withdrawn_by: str) -> Ticket: ...
-    def hand_back(self, ticket_id: str, handed_back_by: str) -> Ticket: ...
+    def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str, at: datetime) -> Ticket: ...
+    def withdraw_handoff(self, ticket_id: str, withdrawn_by: str, at: datetime) -> Ticket: ...
+    def hand_back(self, ticket_id: str, handed_back_by: str, at: datetime) -> Ticket: ...
     def delete(self, ticket_id: str) -> None: ...
     def mark_stopped_waiting(self, started: Ticket) -> Ticket: ...
     def land_analysis(
@@ -558,21 +585,21 @@ class _MemoryTicketStore:
             updated = latest.without_rejected_message(saved, prior_draft)
             return self._write_conversation(latest, updated)
 
-    def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str) -> Ticket:
+    def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str, at: datetime) -> Ticket:
         with self._lock:
             ticket = self._tickets.get(ticket_id)
             if ticket is None:
                 raise TicketNotFound(ticket_id)
-            updated = ticket.assign_handoff(owner, confirmed_by)
+            updated = ticket.assign_handoff(owner, confirmed_by, at)
             self._tickets[ticket_id] = updated
             return updated
 
-    def withdraw_handoff(self, ticket_id: str, withdrawn_by: str) -> Ticket:
+    def withdraw_handoff(self, ticket_id: str, withdrawn_by: str, at: datetime) -> Ticket:
         with self._lock:
             ticket = self._tickets.get(ticket_id)
             if ticket is None:
                 raise TicketNotFound(ticket_id)
-            updated = ticket.withdraw_handoff(withdrawn_by)
+            updated = ticket.withdraw_handoff(withdrawn_by, at)
             self._tickets[ticket_id] = updated
             return updated
 
@@ -614,12 +641,12 @@ class _MemoryTicketStore:
             updated = latest.with_support_reply(reply, expected_revision)
             return self._write_conversation(latest, updated)
 
-    def hand_back(self, ticket_id: str, handed_back_by: str) -> Ticket:
+    def hand_back(self, ticket_id: str, handed_back_by: str, at: datetime) -> Ticket:
         with self._lock:
             ticket = self._tickets.get(ticket_id)
             if ticket is None:
                 raise TicketNotFound(ticket_id)
-            updated = ticket.hand_back(handed_back_by)
+            updated = ticket.hand_back(handed_back_by, at)
             self._tickets[ticket_id] = updated
             return updated
 
@@ -902,15 +929,15 @@ class Inbox:
         person = _signed_in(person)
         if owner == person.name or owner in self._support_names:
             raise SolutionEngineerRejected
-        return self._present(self._store.confirm_handoff(ticket_id, owner, person.name))
+        return self._present(self._store.confirm_handoff(ticket_id, owner, person.name, self._now()))
 
     def withdraw_handoff(self, ticket_id: str, *, person: SupportPerson | None = None) -> Ticket:
         person = _signed_in(person)
-        return self._present(self._store.withdraw_handoff(ticket_id, person.name))
+        return self._present(self._store.withdraw_handoff(ticket_id, person.name, self._now()))
 
     def hand_back(self, ticket_id: str, *, person: SupportPerson | None = None) -> Ticket:
         person = _signed_in(person)
-        return self._present(self._store.hand_back(ticket_id, person.name))
+        return self._present(self._store.hand_back(ticket_id, person.name, self._now()))
 
     def reply(
         self,

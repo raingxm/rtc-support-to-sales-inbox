@@ -1,4 +1,5 @@
 from collections.abc import Callable, Sequence
+from datetime import datetime
 
 from psycopg import Connection, IsolationLevel, connect
 from psycopg.types.json import Json
@@ -191,7 +192,7 @@ class PostgresTicketStore:
             latest = _ticket(row)
             return self._write(connection, latest, latest.with_support_reply(reply, expected_revision))
 
-    def hand_back(self, ticket_id: str, handed_back_by: str) -> Ticket:
+    def hand_back(self, ticket_id: str, handed_back_by: str, at: datetime) -> Ticket:
         with self._connect() as connection:
             row = connection.execute(
                 _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
@@ -200,9 +201,9 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             latest = _ticket(row)
-            return self._write(connection, latest, latest.hand_back(handed_back_by))
+            return self._write(connection, latest, latest.hand_back(handed_back_by, at))
 
-    def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str) -> Ticket:
+    def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str, at: datetime) -> Ticket:
         with self._connect() as connection:
             row = connection.execute(
                 _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
@@ -211,11 +212,11 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             ticket = _ticket(row)
-            assigned = ticket.assign_handoff(owner, confirmed_by)
+            assigned = ticket.assign_handoff(owner, confirmed_by, at)
             if assigned is ticket:
                 return ticket
 
-            connection.execute(
+            assigned_row = connection.execute(
                 """
                 INSERT INTO rtc_handoffs (ticket_number, owner, confirmed_by, withdrawn_by)
                 SELECT number, %s, %s, NULL FROM rtc_tickets WHERE id = %s
@@ -227,11 +228,13 @@ class PostgresTicketStore:
                 """,
                 (owner, confirmed_by, ticket_id),
             )
-            confirmed = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket_id,)).fetchone()
-            assert confirmed is not None
-            return _ticket(confirmed)
+            if not assigned_row.rowcount:
+                stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket_id,)).fetchone()
+                assert stored is not None
+                return _ticket(stored)
+            return self._write(connection, ticket, assigned)
 
-    def withdraw_handoff(self, ticket_id: str, withdrawn_by: str) -> Ticket:
+    def withdraw_handoff(self, ticket_id: str, withdrawn_by: str, at: datetime) -> Ticket:
         with self._connect() as connection:
             row = connection.execute(
                 _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
@@ -240,7 +243,7 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             ticket = _ticket(row)
-            ticket.withdraw_handoff(withdrawn_by)
+            withdrawn = ticket.withdraw_handoff(withdrawn_by, at)
             connection.execute(
                 """
                 UPDATE rtc_handoffs
@@ -249,6 +252,4 @@ class PostgresTicketStore:
                 """,
                 (withdrawn_by, ticket_id),
             )
-            stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket_id,)).fetchone()
-            assert stored is not None
-            return _ticket(stored)
+            return self._write(connection, ticket, withdrawn)

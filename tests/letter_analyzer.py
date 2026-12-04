@@ -69,7 +69,10 @@ app = create_app(
         store=PostgresTicketStore(_database_url) if _database_url else None,
         wait_limit=6,
     ),
-    staff={"playwright-support-token": SupportPerson(name="Riley Cho")},
+    staff={
+        "playwright-support-token": SupportPerson(name="Riley Cho"),
+        "playwright-sam-token": SupportPerson(name="Sam Adeyemi"),
+    },
     database_url=_database_url,
 )
 
