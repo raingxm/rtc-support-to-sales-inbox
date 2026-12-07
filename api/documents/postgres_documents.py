@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from psycopg import Connection, IsolationLevel, connect
 
-from api.document_search import (
+from api.documents.document_search import (
     SdkVersion, SearchExcerpt, SectionVersion, chunk_sections, create_index, document_language, document_terms,
     heading_terms, query_terms, rank_excerpts,
 )

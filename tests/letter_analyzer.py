@@ -4,11 +4,12 @@ from os import getenv
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from api.inbox import Clarification, DocumentationPage, Inbox, SAMPLES, SupportPerson, _Draft
-from api.main import create_app
+from api.documents.trtc_documents import TrtcDocuments
+from api.http.app import create_app
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
-from api.postgres import PostgresTicketStore
-from api.trtc_documents import TrtcDocuments
+from api.tickets.domain import Clarification, DocumentationPage, SupportPerson, _Draft
+from api.tickets.inbox import Inbox, SAMPLES
+from api.tickets.postgres import PostgresTicketStore
 from tests.trtc_reading_pages import reading_page, reading_pages
 
 

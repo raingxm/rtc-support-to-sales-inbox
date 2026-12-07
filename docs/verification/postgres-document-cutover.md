@@ -7,7 +7,7 @@
 在隔离 PostgreSQL schema 中直接拉取腾讯云官方阅读页（`RTC_TRTC_DOC_BACKEND=postgres`、`RTC_TRTC_RAG=1`），共导入 **15 条精选原句**与 **205 个可检索 Web SDK 段落**（耗时 51.97 秒），随后执行包含 11 道基线/FAQ 题、4 道未参与调参复核题、1 道缺版本澄清题和 4 道拒答反例的真实模型验收：
 
 ```bash
-.venv/bin/python -m api.trtc_documents
+.venv/bin/python -m api.documents.trtc_documents
 .venv/bin/python -m tests.evaluate_document_search --backend postgres --include-holdouts --live-answers
 ```
 
@@ -52,7 +52,7 @@
 
 ### 切换顺序（SQLite → PostgreSQL）
 
-1. **预导入（不影响在线流量）**：保持在线实例仍为 `RTC_TRTC_DOC_BACKEND=sqlite`，在目标数据库执行 `RTC_TRTC_DOC_BACKEND=postgres RTC_TRTC_RAG=1 .venv/bin/python -m api.trtc_documents`，创建文档表并导入全部精选原句与 20 页 Web 语料。
+1. **预导入（不影响在线流量）**：保持在线实例仍为 `RTC_TRTC_DOC_BACKEND=sqlite`，在目标数据库执行 `RTC_TRTC_DOC_BACKEND=postgres RTC_TRTC_RAG=1 .venv/bin/python -m api.documents.trtc_documents`，创建文档表并导入全部精选原句与 20 页 Web 语料。
 2. **切换前核验**：运行 `.venv/bin/python -m tests.evaluate_document_search --backend postgres --include-holdouts --live-answers` 确认召回、模型答复与反例转人工正常。
 3. **滚动重启切换**：在各实例环境变量设置 `RTC_TRTC_DOC_BACKEND=postgres`（按需设置 `RTC_TRTC_CANDIDATE_LIMIT`，默认 `96`），逐台重启 API 实例。
 4. **入口验收**：在客户入口与支持入口提交一轮 TRTC Web SDK 提问，确认回复与官方原句一致。
@@ -61,8 +61,8 @@
 
 1. **导出当前有效文档状态**：切回 SQLite 前，不要直接使用切换前遗留在磁盘上的旧 `.rtc-docs/passages.sqlite3`（否则可能把在 PostgreSQL 运行期间因 404/410 或删句而撤销的引文重新当成未过期缓存发给客户）。先在各节点执行：
    ```bash
-   .venv/bin/python -m api.trtc_documents --export-sqlite .rtc-docs/passages.sqlite3
+   .venv/bin/python -m api.documents.trtc_documents --export-sqlite .rtc-docs/passages.sqlite3
    ```
-   该命令以 `REPEATABLE READ` 读取 PostgreSQL 当前仅未失效（`verified_at IS NOT NULL`）的精选原句、Web 段落及同页核验计数，保留原始 `verified_at` 时间戳（不重置 48 小时有效期），通过临时文件原子替换目标 SQLite 文件并清理 `-wal`/`-shm`。若因 PostgreSQL 本身不可达而紧急回退，则先删除旧 SQLite 文件，再执行 `RTC_TRTC_DOC_BACKEND=sqlite .venv/bin/python -m api.trtc_documents --web-corpus` 从官网重导。
+   该命令以 `REPEATABLE READ` 读取 PostgreSQL 当前仅未失效（`verified_at IS NOT NULL`）的精选原句、Web 段落及同页核验计数，保留原始 `verified_at` 时间戳（不重置 48 小时有效期），通过临时文件原子替换目标 SQLite 文件并清理 `-wal`/`-shm`。若因 PostgreSQL 本身不可达而紧急回退，则先删除旧 SQLite 文件，再执行 `RTC_TRTC_DOC_BACKEND=sqlite .venv/bin/python -m api.documents.trtc_documents --web-corpus` 从官网重导。
 2. **滚动切回**：将 `RTC_TRTC_DOC_BACKEND` 改回 `sqlite`（保持 `DATABASE_URL` 不变，工单、会话、商机和已发出的历史回复全部留在 PostgreSQL），逐台重启实例。
 3. **自动化验证**：`tests.test_postgres.PostgresInboxTest.test_sqlite_rollback_export_preserves_tickets_and_excludes_revoked_citations` 在隔离 PostgreSQL 上模拟完整「切换 → 发回复 → 404 与删句失效 → 官网 503 故障期间导出回退 SQLite → 校验历史工单保留、已撤销引文不复活、未撤销引文沿用原 48 小时窗口按时过期」全过程并通过。

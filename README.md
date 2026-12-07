@@ -58,7 +58,7 @@ Document replies for this pilot do not need `OPENAI_API_KEY`. If you set a model
 
 The API stores checked passages in `.rtc-docs/passages.sqlite3`.
 
-To search more official Web SDK pages, set `RTC_TRTC_RAG=1` and `OPENAI_API_KEY`. Run `.venv/bin/python -m api.trtc_documents --web-corpus`. Restart FastAPI.
+To search more official Web SDK pages, set `RTC_TRTC_RAG=1` and `OPENAI_API_KEY`. Run `.venv/bin/python -m api.documents.trtc_documents --web-corpus`. Restart FastAPI.
 
 ## Analyze a new letter
 

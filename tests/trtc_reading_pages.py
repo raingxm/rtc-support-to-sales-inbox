@@ -1,5 +1,5 @@
-from api.trtc_documents import ReadingPage
-from api.trtc_topics import PASSAGES
+from api.documents.trtc_documents import ReadingPage
+from api.documents.trtc_topics import PASSAGES
 
 
 WEB_EN, WEB_ZH = PASSAGES[0].urls

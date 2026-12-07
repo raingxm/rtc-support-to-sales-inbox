@@ -5,11 +5,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 
-from api.document_search import SectionVersion
-from api.inbox import DocumentationPage, Inbox, Letter, SupportPerson, _Draft
+from api.documents.document_search import SectionVersion
+from api.documents.trtc_documents import ReadingPage, TrtcDocuments
+from api.documents.trtc_topics import PASSAGES, candidates
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
-from api.trtc_documents import ReadingPage, TrtcDocuments
-from api.trtc_topics import PASSAGES, candidates
+from api.tickets.domain import DocumentationPage, Letter, SupportPerson, _Draft
+from api.tickets.inbox import Inbox
 from tests.trtc_pilot_cases import CASES
 from tests.trtc_reading_pages import JOIN, WEB_EN, WEB_ZH, reading_page, reading_pages
 

@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from api.trtc_topics import candidates
+from api.documents.trtc_topics import candidates
 from tests.trtc_pilot_cases import CASES
 
 
@@ -16,7 +16,7 @@ _TOP_K = 5
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--index", type=Path, required=True, help="An index populated by api.trtc_documents.")
+    parser.add_argument("--index", type=Path, required=True, help="An index populated by api.documents.trtc_documents.")
     args = parser.parse_args()
     if not args.index.is_file():
         parser.error("Import the TRTC documents before running retrieval evaluation.")

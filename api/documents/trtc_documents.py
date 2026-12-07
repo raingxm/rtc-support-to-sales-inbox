@@ -19,15 +19,15 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from psycopg import Error as PostgresError
 
-from api.document_search import SearchExcerpt, SdkVersion, SectionVersion, create_index, replace_page, search, verified_at, web_corpus
-from api.inbox import AnalysisFailed, Citation, Clarification, DocumentationPage
+from api.documents.document_search import SearchExcerpt, SdkVersion, SectionVersion, create_index, replace_page, search, verified_at, web_corpus
+from api.documents.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
+from api.documents.trtc_topics import PASSAGES, candidates, clarification, is_chinese, web_corpus_applies, web_sdk_version, web_version_reply
 from api.model_analyzer import DocumentAnswer
-from api.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
-from api.trtc_topics import PASSAGES, candidates, clarification, is_chinese, web_corpus_applies, web_sdk_version, web_version_reply
+from api.tickets.domain import AnalysisFailed, Citation, Clarification, DocumentationPage
 
 
 CACHE_LIFETIME = timedelta(hours=48)
-DEFAULT_INDEX = Path(__file__).resolve().parents[1] / ".rtc-docs" / "passages.sqlite3"
+DEFAULT_INDEX = Path(__file__).resolve().parents[2] / ".rtc-docs" / "passages.sqlite3"
 _MAX_PAGE_BYTES = 2_000_000
 _BLOCKS = {"div", "p", "li", "ol", "ul", "br", "pre", "table", "section", "h2", "h3", "h4"}
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}

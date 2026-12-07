@@ -16,16 +16,17 @@ from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 from uvicorn import Config, Server
 
-from api.document_search import SectionVersion
-from api.inbox import (
-    DocumentationPage, HandoffRejected, Inbox, Letter, Owner, QuoteRejected, ReplyContextChanged, SAMPLES, SupportPerson,
+from api.documents.document_search import SectionVersion
+from api.documents.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
+from api.documents.trtc_documents import ReadingPage, TrtcDocuments, configured_documents
+from api.http.app import create_app
+from api.model_analyzer import DocumentAnswer, DocumentEvidence
+from api.tickets.domain import (
+    DocumentationPage, HandoffRejected, Letter, Owner, QuoteRejected, ReplyContextChanged, SupportPerson,
     TicketNotFound, _Draft,
 )
-from api.postgres import PostgresTicketStore
-from api.main import create_app
-from api.model_analyzer import DocumentAnswer, DocumentEvidence
-from api.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
-from api.trtc_documents import ReadingPage, TrtcDocuments, configured_documents
+from api.tickets.inbox import Inbox, SAMPLES
+from api.tickets.postgres import PostgresTicketStore
 from tests.evaluate_document_search import USER_SIG
 from tests.trtc_pilot_cases import CASES as PILOT_CASES
 from tests.trtc_reading_pages import JOIN, WEB_EN, WEB_ZH, reading_page, reading_pages
@@ -792,7 +793,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
             return connection
 
         # Hold only the reader's reconnect so the real writes must commit in the listener gap.
-        with patch("api.customer_updates.connect", side_effect=connect_listener):
+        with patch("api.http.customer_updates.connect", side_effect=connect_listener):
             async with self.serve(listener_name=listener_name) as reader_port, self.serve() as writer_port:
                 try:
                     await asyncio.to_thread(
