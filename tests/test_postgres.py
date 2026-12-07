@@ -8,12 +8,13 @@ from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
-from unittest import IsolatedAsyncioTestCase, skipUnless
+from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
+from psycopg.errors import LockNotAvailable, UniqueViolation
 from uvicorn import Config, Server
 
 from api.documents.document_search import SectionVersion
@@ -59,6 +60,9 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.dsn = make_conninfo(_TEST_DATABASE_URL, options=f"-c search_path={self.schema.as_string()}")
 
     def drop_test_schema(self) -> None:
+        from api.tickets.postgres import dispose_ticket_engines
+
+        dispose_ticket_engines()
         with connect(_TEST_DATABASE_URL) as connection:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(self.schema))
 
@@ -91,14 +95,14 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
             connection.execute("""
                 CREATE FUNCTION reject_test_reply() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
-                    IF NEW.content->'replies'->-1->>'body' = 'Rollback this reply' THEN
+                    IF NEW.kind = 'reply' AND NEW.body = 'Rollback this reply' THEN
                         RAISE EXCEPTION 'test rejects reply at commit';
                     END IF;
                     RETURN NEW;
                 END;
                 $$;
                 CREATE CONSTRAINT TRIGGER reject_test_reply
-                AFTER UPDATE ON rtc_tickets DEFERRABLE INITIALLY DEFERRED
+                AFTER INSERT ON rtc_messages DEFERRABLE INITIALLY DEFERRED
                 FOR EACH ROW EXECUTE FUNCTION reject_test_reply();
             """)
         async with self.serve() as reader_port, self.serve() as writer_port:
@@ -891,7 +895,9 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertIsNotNone(first)
         self.assertEqual(first, second)
         with connect(self.dsn) as connection:
-            rows = connection.execute("SELECT ticket_number, owner FROM rtc_handoffs").fetchall()
+            rows = connection.execute(
+                "SELECT ticket_number, owner FROM rtc_opportunities WHERE owner IS NOT NULL"
+            ).fetchall()
         self.assertEqual(rows, [(1043, first.owner)])
 
     async def test_reopening_keeps_who_confirmed_who_withdrew_and_who_handed_back(self) -> None:
@@ -1109,6 +1115,179 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertEqual(waiting.pending.reason, "documentation-unopened")
         self.assertEqual(waiting.pending.waiting_seconds, 45)
 
+    def test_alembic_creates_four_ticket_tables_in_the_search_path(self) -> None:
+        PostgresTicketStore(self.dsn)
+        with connect(self.dsn) as connection:
+            tables = {
+                row[0] for row in connection.execute(
+                    """
+                    SELECT table_name FROM information_schema.tables
+                    WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
+                    """
+                ).fetchall()
+            }
+            ticket_columns = {
+                row[0] for row in connection.execute(
+                    """
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = 'rtc_tickets'
+                    """
+                ).fetchall()
+            }
+            cascades = connection.execute(
+                """
+                SELECT tc.table_name, rc.delete_rule
+                FROM information_schema.table_constraints AS tc
+                JOIN information_schema.referential_constraints AS rc
+                  ON rc.constraint_schema = tc.constraint_schema
+                 AND rc.constraint_name = tc.constraint_name
+                WHERE tc.constraint_schema = current_schema()
+                  AND tc.constraint_type = 'FOREIGN KEY'
+                """
+            ).fetchall()
+            identity = connection.execute(
+                """
+                SELECT is_identity, identity_start
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'rtc_tickets' AND column_name = 'number'
+                """
+            ).fetchone()
+            generated_id = connection.execute(
+                """
+                SELECT is_generated, generation_expression
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'rtc_tickets' AND column_name = 'id'
+                """
+            ).fetchone()
+            engineer = connection.execute(
+                """
+                SELECT indexdef FROM pg_indexes
+                WHERE schemaname = current_schema() AND indexname = 'one_current_solution_engineer'
+                """
+            ).fetchone()
+            revision = connection.execute("SELECT version_num FROM alembic_version").fetchall()
+
+        self.assertTrue(
+            {"rtc_tickets", "rtc_opportunities", "rtc_messages", "rtc_operations", "alembic_version"} <= tables
+        )
+        self.assertNotIn("rtc_handoffs", tables)
+        self.assertFalse(tables & {"rtc_document_pages", "rtc_document_passages", "rtc_document_quotes"})
+        self.assertNotIn("content", ticket_columns)
+        self.assertEqual(ticket_columns, {
+            "number", "id", "sample_order", "title", "customer", "credential", "reply_draft", "reply_revision",
+            "taken_over", "handed_back_by", "awaiting_reply", "pending_reason", "triage_kind", "triage_payload",
+        })
+        self.assertEqual(
+            {table for table, rule in cascades if rule == "CASCADE"},
+            {"rtc_opportunities", "rtc_messages", "rtc_operations"},
+        )
+        self.assertEqual(identity, ("YES", "1043"))
+        self.assertEqual(generated_id[0], "ALWAYS")
+        self.assertIn("RTC-", generated_id[1])
+        self.assertIsNotNone(engineer)
+        self.assertIn("owner IS NOT NULL", engineer[0])
+        self.assertEqual(revision, [("0001_relational_tickets",)])
+
+    async def test_deleting_a_ticket_removes_its_conversation_opportunity_and_operations(self) -> None:
+        store = PostgresTicketStore(self.dsn)
+        inbox = Inbox.open(SAMPLES, analyzer=FixedAnalyzer(), store=store)
+        ticket = await inbox.submit(Letter(customer="Cypress Video", body=_PILOT))
+        inbox.confirm_handoff(ticket.id, "Maya Chen", person=_SUPPORT)
+        inbox.reply(ticket.id, "I'll check the recording failure.", person=_SUPPORT)
+        store.delete(ticket.id)
+
+        with connect(self.dsn) as connection:
+            counts = connection.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM rtc_tickets WHERE id = %s),
+                    (SELECT count(*) FROM rtc_messages WHERE ticket_number = 1043),
+                    (SELECT count(*) FROM rtc_opportunities WHERE ticket_number = 1043),
+                    (SELECT count(*) FROM rtc_operations WHERE ticket_number = 1043)
+                """,
+                (ticket.id,),
+            ).fetchone()
+        self.assertEqual(counts, (0, 0, 0, 0))
+
+    def test_a_ticket_keeps_at_most_one_current_solution_engineer(self) -> None:
+        PostgresTicketStore(self.dsn)
+        Inbox.open(SAMPLES, analyzer=FixedAnalyzer(), store=PostgresTicketStore(self.dsn))
+        with connect(self.dsn) as connection:
+            with self.assertRaises(UniqueViolation):
+                connection.execute(
+                    """
+                    INSERT INTO rtc_opportunities (ticket_number, owner, confirmed_by)
+                    VALUES (
+                        (SELECT number FROM rtc_tickets WHERE id = 'RTC-1042'),
+                        'Maya Chen', 'Riley Cho'
+                    ),
+                    (
+                        (SELECT number FROM rtc_tickets WHERE id = 'RTC-1042'),
+                        'Jordan Lee', 'Riley Cho'
+                    )
+                    """
+                )
+            connection.rollback()
+
+    async def test_an_update_locks_the_ticket_and_keeps_unchanged_conversation_rows(self) -> None:
+        held = Event()
+        release = Event()
+
+        class PausingStore(PostgresTicketStore):
+            def _write(self, connection, previous, ticket):
+                result = super()._write(connection, previous, ticket)
+                signed = ticket.replies[-1].author if ticket.replies != previous.replies and ticket.replies else None
+                if signed:
+                    held.set()
+                    if not release.wait(timeout=5):
+                        raise TimeoutError
+                return result
+
+        store = PausingStore(self.dsn)
+        inbox = Inbox.open(SAMPLES, analyzer=FixedAnalyzer(), store=store)
+        ticket = await inbox.submit(Letter(customer="Cypress Video", body=_PILOT))
+        with connect(self.dsn) as connection:
+            before = connection.execute(
+                """
+                SELECT seq, ctid::text, body FROM rtc_messages
+                WHERE ticket_number = (SELECT number FROM rtc_tickets WHERE id = %s)
+                ORDER BY seq
+                """,
+                (ticket.id,),
+            ).fetchall()
+
+        def reply() -> None:
+            inbox.reply(ticket.id, "I'll check the recording failure.", person=_SUPPORT)
+
+        writing = asyncio.create_task(asyncio.to_thread(reply))
+        try:
+            self.assertTrue(await asyncio.to_thread(held.wait, 3))
+            with connect(self.dsn, autocommit=True) as connection:
+                with self.assertRaises(LockNotAvailable):
+                    connection.execute(
+                        "SELECT id FROM rtc_tickets WHERE id = %s FOR UPDATE NOWAIT",
+                        (ticket.id,),
+                    )
+        finally:
+            release.set()
+        await writing
+
+        with connect(self.dsn) as connection:
+            after = connection.execute(
+                """
+                SELECT seq, ctid::text, kind, body FROM rtc_messages
+                WHERE ticket_number = (SELECT number FROM rtc_tickets WHERE id = %s)
+                ORDER BY seq
+                """,
+                (ticket.id,),
+            ).fetchall()
+        self.assertEqual(after[0][:3], (*before[0][:2], "customer"))
+        self.assertEqual(after[0][3], _PILOT)
+        self.assertEqual([row[2] for row in after], ["customer", "reply"])
+        self.assertEqual(after[1][3], "I'll check the recording failure.")
+
 
 class _Clock:
     def __init__(self) -> None:
@@ -1119,3 +1298,23 @@ class _Clock:
 
     def advance(self, seconds: int) -> None:
         self.current += timedelta(seconds=seconds)
+
+
+class TicketStorageBoundaryTest(TestCase):
+    def test_domain_and_http_do_not_own_ticket_tables_or_sessions(self) -> None:
+        roots = [
+            Path("api/tickets/domain.py"),
+            Path("api/tickets/inbox.py"),
+            Path("api/tickets/store.py"),
+            Path("api/http/app.py"),
+            Path("api/http/customer_updates.py"),
+            Path("api/documents"),
+        ]
+        offenders = []
+        for root in roots:
+            paths = [root] if root.is_file() else root.rglob("*.py")
+            for path in paths:
+                source = path.read_text()
+                if "sqlalchemy" in source or "Session(" in source or "rtc_opportunities" in source:
+                    offenders.append(str(path))
+        self.assertEqual(offenders, [])
