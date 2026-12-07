@@ -1,15 +1,11 @@
 from collections.abc import Callable, Sequence
-from datetime import datetime
 
 from psycopg import Connection, IsolationLevel, connect
 from psycopg.types.json import Json
 
 from api.documents.postgres_documents import publication_transaction
 from api.http.customer_updates import CHANNEL
-from api.tickets.domain import (
-    STOPPED_WAITING, CustomerMessage, Owner, PendingReason, Reply, Ticket, TicketContent, TicketNotFound,
-    Triage,
-)
+from api.tickets.domain import Ticket, TicketContent, TicketNotFound
 
 
 _CREATE_TICKETS = """
@@ -52,16 +48,21 @@ def _ticket(row: _TicketRow) -> Ticket:
     })
 
 
+def _owner(ticket: Ticket) -> str | None:
+    return None if ticket.handoff is None else ticket.handoff.owner
+
+
 class PostgresTicketStore:
     def __init__(self, database_url: str) -> None:
         self._database_url = database_url
+        self._ensure_tables()
 
     def _connect(self) -> Connection:
         connection = connect(self._database_url, connect_timeout=5)
         connection.isolation_level = IsolationLevel.READ_COMMITTED
         return connection
 
-    def seed(self, samples: Sequence[Ticket]) -> None:
+    def _ensure_tables(self) -> None:
         with self._connect() as connection:
             connection.execute("SELECT pg_advisory_xact_lock(7492060001042)")
             connection.execute(_CREATE_TICKETS)
@@ -69,6 +70,9 @@ class PostgresTicketStore:
             connection.execute("ALTER TABLE rtc_handoffs ADD COLUMN IF NOT EXISTS confirmed_by text")
             connection.execute("ALTER TABLE rtc_handoffs ADD COLUMN IF NOT EXISTS withdrawn_by text")
             connection.execute("ALTER TABLE rtc_handoffs ALTER COLUMN owner DROP NOT NULL")
+
+    def seed(self, samples: Sequence[Ticket]) -> None:
+        with self._connect() as connection:
             for position, sample in enumerate(samples):
                 connection.execute(
                     """
@@ -95,7 +99,7 @@ class PostgresTicketStore:
             row = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket_id,)).fetchone()
             return None if row is None else _ticket(row)
 
-    def append(self, content: TicketContent) -> Ticket:
+    def create(self, content: TicketContent) -> Ticket:
         with self._connect() as connection:
             row = connection.execute(
                 "INSERT INTO rtc_tickets (content) VALUES (%s) RETURNING id, sample_order, content, NULL, NULL, NULL",
@@ -104,20 +108,7 @@ class PostgresTicketStore:
             assert row is not None
             return _ticket(row)
 
-    def _write(self, connection: Connection, previous: Ticket, ticket: Ticket) -> Ticket:
-        connection.execute(
-            "UPDATE rtc_tickets SET content = %s WHERE id = %s",
-            (Json(ticket.model_dump(mode="json", include=set(TicketContent.model_fields))), ticket.id),
-        )
-        stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket.id,)).fetchone()
-        assert stored is not None
-        if ticket.customer_view_changed(previous):
-            connection.execute("SELECT pg_notify(" + CHANNEL + ", %s)", (ticket.id,))
-        return _ticket(stored)
-
-    def append_message(
-        self, ticket_id: str, message: CustomerMessage, *, awaiting_reply: bool = False,
-    ) -> tuple[Ticket, str | None]:
+    def update(self, ticket_id: str, change: Callable[[Ticket], Ticket]) -> Ticket:
         with self._connect() as connection:
             row = connection.execute(
                 _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
@@ -126,97 +117,27 @@ class PostgresTicketStore:
             if row is None:
                 raise TicketNotFound(ticket_id)
             latest = _ticket(row)
-            updated = latest.with_customer_message(message, awaiting_reply=awaiting_reply)
-            return self._write(connection, latest, updated), latest.reply_draft
-
-    def drop_last_message(self, saved: Ticket, prior_draft: str | None) -> Ticket:
-        with self._connect() as connection:
-            row = connection.execute(
-                _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
-                (saved.id,),
-            ).fetchone()
-            if row is None:
-                raise TicketNotFound(saved.id)
-            latest = _ticket(row)
-            updated = latest.without_rejected_message(saved, prior_draft)
-            return latest if updated is latest else self._write(connection, latest, updated)
+            with publication_transaction(self._database_url, connection):
+                updated = change(latest)
+            if updated is latest:
+                return latest
+            return self._write(connection, latest, updated)
 
     def delete(self, ticket_id: str) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM rtc_tickets WHERE id = %s", (ticket_id,))
 
-    def land_analysis(
-        self,
-        started: Ticket,
-        triage: Triage | None,
-        title: str,
-        publication: Callable[[], tuple[Reply | None, PendingReason | None]] | None,
-        *,
-        late: bool,
-    ) -> Ticket:
-        with self._connect() as connection:
-            row = connection.execute(
-                _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
-                (started.id,),
-            ).fetchone()
-            if row is None:
-                raise TicketNotFound(started.id)
-            latest = _ticket(row)
-            with publication_transaction(self._database_url, connection):
-                updated = latest.with_analysis(started, triage, title, publication, late=late)
-            return latest if updated is latest else self._write(connection, latest, updated)
-
-    def mark_stopped_waiting(self, started: Ticket) -> Ticket:
-        with self._connect() as connection:
-            row = connection.execute(
-                _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
-                (started.id,),
-            ).fetchone()
-            if row is None:
-                raise TicketNotFound(started.id)
-            latest = _ticket(row)
-            if latest.reply_revision != started.reply_revision:
-                return latest
-            return self._write(connection, latest, latest.model_copy(update={
-                "pending_reason": STOPPED_WAITING, "awaiting_reply": False,
-            }))
-
-    def add_reply(self, ticket_id: str, reply: Reply, expected_revision: int | None) -> Ticket:
-        with self._connect() as connection:
-            row = connection.execute(
-                _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
-                (ticket_id,),
-            ).fetchone()
-            if row is None:
-                raise TicketNotFound(ticket_id)
-            latest = _ticket(row)
-            return self._write(connection, latest, latest.with_support_reply(reply, expected_revision))
-
-    def hand_back(self, ticket_id: str, handed_back_by: str, at: datetime) -> Ticket:
-        with self._connect() as connection:
-            row = connection.execute(
-                _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
-                (ticket_id,),
-            ).fetchone()
-            if row is None:
-                raise TicketNotFound(ticket_id)
-            latest = _ticket(row)
-            return self._write(connection, latest, latest.hand_back(handed_back_by, at))
-
-    def confirm_handoff(self, ticket_id: str, owner: Owner, confirmed_by: str, at: datetime) -> Ticket:
-        with self._connect() as connection:
-            row = connection.execute(
-                _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
-                (ticket_id,),
-            ).fetchone()
-            if row is None:
-                raise TicketNotFound(ticket_id)
-            ticket = _ticket(row)
-            assigned = ticket.assign_handoff(owner, confirmed_by, at)
-            if assigned is ticket:
-                return ticket
-
-            assigned_row = connection.execute(
+    def _persist_handoff(self, connection: Connection, previous: Ticket, ticket: Ticket) -> bool:
+        previous_owner = _owner(previous)
+        owner = _owner(ticket)
+        if (
+            previous_owner == owner
+            and previous.confirmed_by == ticket.confirmed_by
+            and previous.withdrawn_by == ticket.withdrawn_by
+        ):
+            return True
+        if owner is not None:
+            assigned = connection.execute(
                 """
                 INSERT INTO rtc_handoffs (ticket_number, owner, confirmed_by, withdrawn_by)
                 SELECT number, %s, %s, NULL FROM rtc_tickets WHERE id = %s
@@ -226,30 +147,30 @@ class PostgresTicketStore:
                     withdrawn_by = NULL
                 WHERE rtc_handoffs.owner IS NULL
                 """,
-                (owner, confirmed_by, ticket_id),
+                (owner, ticket.confirmed_by, ticket.id),
             )
-            if not assigned_row.rowcount:
-                stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket_id,)).fetchone()
-                assert stored is not None
-                return _ticket(stored)
-            return self._write(connection, ticket, assigned)
+            return bool(assigned.rowcount)
+        connection.execute(
+            """
+            UPDATE rtc_handoffs
+            SET owner = NULL, withdrawn_by = %s
+            WHERE ticket_number = (SELECT number FROM rtc_tickets WHERE id = %s)
+            """,
+            (ticket.withdrawn_by, ticket.id),
+        )
+        return True
 
-    def withdraw_handoff(self, ticket_id: str, withdrawn_by: str, at: datetime) -> Ticket:
-        with self._connect() as connection:
-            row = connection.execute(
-                _SELECT_TICKETS + "WHERE t.id = %s FOR UPDATE OF t",
-                (ticket_id,),
-            ).fetchone()
-            if row is None:
-                raise TicketNotFound(ticket_id)
-            ticket = _ticket(row)
-            withdrawn = ticket.withdraw_handoff(withdrawn_by, at)
-            connection.execute(
-                """
-                UPDATE rtc_handoffs
-                SET owner = NULL, withdrawn_by = %s
-                WHERE ticket_number = (SELECT number FROM rtc_tickets WHERE id = %s)
-                """,
-                (withdrawn_by, ticket_id),
-            )
-            return self._write(connection, ticket, withdrawn)
+    def _write(self, connection: Connection, previous: Ticket, ticket: Ticket) -> Ticket:
+        if not self._persist_handoff(connection, previous, ticket):
+            stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket.id,)).fetchone()
+            assert stored is not None
+            return _ticket(stored)
+        connection.execute(
+            "UPDATE rtc_tickets SET content = %s WHERE id = %s",
+            (Json(ticket.model_dump(mode="json", include=set(TicketContent.model_fields))), ticket.id),
+        )
+        stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket.id,)).fetchone()
+        assert stored is not None
+        if ticket.customer_view_changed(previous):
+            connection.execute("SELECT pg_notify(" + CHANNEL + ", %s)", (ticket.id,))
+        return _ticket(stored)

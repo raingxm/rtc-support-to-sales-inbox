@@ -148,7 +148,9 @@ class Inbox:
         except (AnalysisUnavailable, AnalysisFailed, QuoteRejected):
             return
         await asyncio.to_thread(
-            self._store.land_analysis, started, triage, draft.title, None, late=False,
+            self._store.update,
+            started.id,
+            lambda latest: latest.with_analysis(started, triage, draft.title, None, late=False),
         )
 
     async def _attempt(self, started: Ticket, *, customer: bool, check_documents: bool) -> _Settled:
@@ -162,7 +164,12 @@ class Inbox:
         return _Settled(draft.title, triage, page, checked_documents)
 
     async def _stop(self, started: Ticket) -> Ticket:
-        return self._present(await asyncio.to_thread(self._store.mark_stopped_waiting, started))
+        def stop(latest: Ticket) -> Ticket:
+            if latest.reply_revision != started.reply_revision:
+                return latest
+            return latest.model_copy(update={"pending_reason": STOPPED_WAITING, "awaiting_reply": False})
+
+        return self._present(await asyncio.to_thread(self._store.update, started.id, stop))
 
     def _remaining_wait(self, ticket: Ticket) -> float:
         spoken_at = ticket.messages[-1].spoken_at
@@ -185,14 +192,10 @@ class Inbox:
                 return self._timed_reply(Reply(body=_cannot_answer(started.messages))), DOCUMENTATION_UNOPENED
             return None, None
 
-        return self._present(await asyncio.to_thread(
-            self._store.land_analysis,
-            started,
-            settled.triage,
-            settled.title,
-            publication,
-            late=late,
-        ))
+        def change(latest: Ticket) -> Ticket:
+            return latest.with_analysis(started, settled.triage, settled.title, publication, late=late)
+
+        return self._present(await asyncio.to_thread(self._store.update, started.id, change))
 
     async def _land_late(self, attempt: asyncio.Task[_Settled], started: Ticket) -> None:
         try:
@@ -282,7 +285,7 @@ class Inbox:
         if self._analyzer is None and not acknowledge:
             raise AnalysisUnavailable
         messages = (CustomerMessage(body=letter.body, spoken_at=self._now()),)
-        ticket = await asyncio.to_thread(self._store.append, TicketContent(
+        ticket = await asyncio.to_thread(self._store.create, TicketContent(
             title=_title_from_message(letter.body),
             customer=letter.customer,
             messages=messages,
@@ -325,10 +328,16 @@ class Inbox:
             raise TicketNotFound(ticket_id)
         if current.handoff is None and self._analyzer is None and not acknowledge:
             raise AnalysisUnavailable
-        saved, prior_draft = await asyncio.to_thread(
-            self._store.append_message, ticket_id, message,
-            awaiting_reply=acknowledge and self._documents is not None,
-        )
+        prior_draft: str | None = None
+
+        def add_message(latest: Ticket) -> Ticket:
+            nonlocal prior_draft
+            prior_draft = latest.reply_draft
+            return latest.with_customer_message(
+                message, awaiting_reply=acknowledge and self._documents is not None,
+            )
+
+        saved = await asyncio.to_thread(self._store.update, ticket_id, add_message)
         if acknowledge:
             self._track(asyncio.create_task(self._resolve_customer(saved)))
             return self._present(saved)
@@ -337,7 +346,9 @@ class Inbox:
         try:
             return await self._resolve(saved)
         except QuoteRejected:
-            await asyncio.to_thread(self._store.drop_last_message, saved, prior_draft)
+            await asyncio.to_thread(
+                self._store.update, saved.id, lambda latest: latest.without_rejected_message(saved, prior_draft),
+            )
             raise
 
     def use_support_names(self, names: Collection[str]) -> None:
@@ -351,15 +362,27 @@ class Inbox:
         person = _signed_in(person)
         if owner == person.name or owner in self._support_names:
             raise SolutionEngineerRejected
-        return self._present(self._store.confirm_handoff(ticket_id, owner, person.name, self._now()))
+        confirmed_by = person.name
+        at = self._now()
+        return self._present(self._store.update(
+            ticket_id, lambda ticket: ticket.assign_handoff(owner, confirmed_by, at),
+        ))
 
     def withdraw_handoff(self, ticket_id: str, *, person: SupportPerson | None = None) -> Ticket:
         person = _signed_in(person)
-        return self._present(self._store.withdraw_handoff(ticket_id, person.name, self._now()))
+        withdrawn_by = person.name
+        at = self._now()
+        return self._present(self._store.update(
+            ticket_id, lambda ticket: ticket.withdraw_handoff(withdrawn_by, at),
+        ))
 
     def hand_back(self, ticket_id: str, *, person: SupportPerson | None = None) -> Ticket:
         person = _signed_in(person)
-        return self._present(self._store.hand_back(ticket_id, person.name, self._now()))
+        handed_back_by = person.name
+        at = self._now()
+        return self._present(self._store.update(
+            ticket_id, lambda ticket: ticket.hand_back(handed_back_by, at),
+        ))
 
     def reply(
         self,
@@ -370,7 +393,9 @@ class Inbox:
         expected_revision: int | None = None,
     ) -> Ticket:
         reply = self._timed_reply(Reply(body=body, author=_signed_in(person).name))
-        return self._present(self._store.add_reply(ticket_id, reply, expected_revision))
+        return self._present(self._store.update(
+            ticket_id, lambda ticket: ticket.with_support_reply(reply, expected_revision),
+        ))
 
 
 SAMPLES = (
