@@ -1,7 +1,5 @@
 """Create the four relational ticket tables.
 
-No JSON document is copied forward, and public-document tables stay outside this migration.
-
 Revision ID: 0001_relational_tickets
 Revises:
 Create Date: 2026-12-07
@@ -16,8 +14,8 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # A database still holding the previous JSON ticket document starts clean.
-    # Rows in that document are not copied into the new tables.
+    # Replace a database that still stores the ticket as one JSON document.
+    # Those rows are not copied into the new tables.
     op.execute("""
         DO $$
         BEGIN
@@ -32,12 +30,14 @@ def upgrade() -> None:
             END IF;
         END $$;
     """)
-    from api.tickets.tables import Base
+    from api.db.base import Base
+    import api.tickets.orm  # noqa: F401
 
     Base.metadata.create_all(op.get_bind())
 
 
 def downgrade() -> None:
-    from api.tickets.tables import Base
+    from api.db.base import Base
+    import api.tickets.orm  # noqa: F401
 
     Base.metadata.drop_all(op.get_bind())

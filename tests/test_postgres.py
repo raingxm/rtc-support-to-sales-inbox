@@ -102,7 +102,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 END;
                 $$;
                 CREATE CONSTRAINT TRIGGER reject_test_reply
-                AFTER INSERT ON rtc_messages DEFERRABLE INITIALLY DEFERRED
+                AFTER INSERT ON rtc_ticket_messages DEFERRABLE INITIALLY DEFERRED
                 FOR EACH ROW EXECUTE FUNCTION reject_test_reply();
             """)
         async with self.serve() as reader_port, self.serve() as writer_port:
@@ -896,7 +896,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         with connect(self.dsn) as connection:
             rows = connection.execute(
-                "SELECT ticket_number, owner FROM rtc_opportunities WHERE owner IS NOT NULL"
+                "SELECT ticket_number, owner FROM rtc_handoffs WHERE owner IS NOT NULL"
             ).fetchall()
         self.assertEqual(rows, [(1043, first.owner)])
 
@@ -1161,33 +1161,57 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                   AND table_name = 'rtc_tickets' AND column_name = 'id'
                 """
             ).fetchone()
-            engineer = connection.execute(
+            def columns(table: str) -> set[str]:
+                return {
+                    row[0] for row in connection.execute(
+                        """
+                        SELECT column_name FROM information_schema.columns
+                        WHERE table_schema = current_schema() AND table_name = %s
+                        """,
+                        (table,),
+                    ).fetchall()
+                }
+
+            handoff_columns = columns("rtc_handoffs")
+            message_columns = columns("rtc_ticket_messages")
+            operation_columns = columns("rtc_ticket_operations")
+            message_index = connection.execute(
                 """
                 SELECT indexdef FROM pg_indexes
-                WHERE schemaname = current_schema() AND indexname = 'one_current_solution_engineer'
+                WHERE schemaname = current_schema() AND tablename = 'rtc_ticket_messages'
+                  AND indexdef LIKE '%%message_index%%'
                 """
             ).fetchone()
             revision = connection.execute("SELECT version_num FROM alembic_version").fetchall()
 
         self.assertTrue(
-            {"rtc_tickets", "rtc_opportunities", "rtc_messages", "rtc_operations", "alembic_version"} <= tables
+            {"rtc_tickets", "rtc_handoffs", "rtc_ticket_messages", "rtc_ticket_operations", "alembic_version"} <= tables
         )
-        self.assertNotIn("rtc_handoffs", tables)
-        self.assertFalse(tables & {"rtc_document_pages", "rtc_document_passages", "rtc_document_quotes"})
+        self.assertFalse(tables & {
+            "rtc_opportunities", "rtc_messages", "rtc_operations",
+            "rtc_document_pages", "rtc_document_passages", "rtc_document_quotes",
+        })
         self.assertNotIn("content", ticket_columns)
         self.assertEqual(ticket_columns, {
             "number", "id", "sample_order", "title", "customer", "credential", "reply_draft", "reply_revision",
             "taken_over", "handed_back_by", "awaiting_reply", "pending_reason", "triage_kind", "triage_payload",
         })
+        self.assertEqual(handoff_columns, {"ticket_number", "owner", "confirmed_by", "withdrawn_by"})
+        self.assertEqual(message_columns, {
+            "id", "ticket_number", "seq", "kind", "message_index", "body", "author", "occurred_at", "citations",
+        })
+        self.assertEqual(operation_columns, {
+            "id", "ticket_number", "seq", "kind", "actor", "at", "engineer",
+        })
         self.assertEqual(
             {table for table, rule in cascades if rule == "CASCADE"},
-            {"rtc_opportunities", "rtc_messages", "rtc_operations"},
+            {"rtc_handoffs", "rtc_ticket_messages", "rtc_ticket_operations"},
         )
         self.assertEqual(identity, ("YES", "1043"))
         self.assertEqual(generated_id[0], "ALWAYS")
         self.assertIn("RTC-", generated_id[1])
-        self.assertIsNotNone(engineer)
-        self.assertIn("owner IS NOT NULL", engineer[0])
+        self.assertIsNotNone(message_index)
+        self.assertIn("message_index IS NOT NULL", message_index[0])
         self.assertEqual(revision, [("0001_relational_tickets",)])
 
     async def test_deleting_a_ticket_removes_its_conversation_opportunity_and_operations(self) -> None:
@@ -1203,9 +1227,9 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 """
                 SELECT
                     (SELECT count(*) FROM rtc_tickets WHERE id = %s),
-                    (SELECT count(*) FROM rtc_messages WHERE ticket_number = 1043),
-                    (SELECT count(*) FROM rtc_opportunities WHERE ticket_number = 1043),
-                    (SELECT count(*) FROM rtc_operations WHERE ticket_number = 1043)
+                    (SELECT count(*) FROM rtc_ticket_messages WHERE ticket_number = 1043),
+                    (SELECT count(*) FROM rtc_handoffs WHERE ticket_number = 1043),
+                    (SELECT count(*) FROM rtc_ticket_operations WHERE ticket_number = 1043)
                 """,
                 (ticket.id,),
             ).fetchone()
@@ -1218,7 +1242,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
             with self.assertRaises(UniqueViolation):
                 connection.execute(
                     """
-                    INSERT INTO rtc_opportunities (ticket_number, owner, confirmed_by)
+                    INSERT INTO rtc_handoffs (ticket_number, owner, confirmed_by)
                     VALUES (
                         (SELECT number FROM rtc_tickets WHERE id = 'RTC-1042'),
                         'Maya Chen', 'Riley Cho'
@@ -1251,7 +1275,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         with connect(self.dsn) as connection:
             before = connection.execute(
                 """
-                SELECT seq, ctid::text, body FROM rtc_messages
+                SELECT seq, ctid::text, body FROM rtc_ticket_messages
                 WHERE ticket_number = (SELECT number FROM rtc_tickets WHERE id = %s)
                 ORDER BY seq
                 """,
@@ -1277,7 +1301,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         with connect(self.dsn) as connection:
             after = connection.execute(
                 """
-                SELECT seq, ctid::text, kind, body FROM rtc_messages
+                SELECT seq, ctid::text, kind, body FROM rtc_ticket_messages
                 WHERE ticket_number = (SELECT number FROM rtc_tickets WHERE id = %s)
                 ORDER BY seq
                 """,
@@ -1315,6 +1339,6 @@ class TicketStorageBoundaryTest(TestCase):
             paths = [root] if root.is_file() else root.rglob("*.py")
             for path in paths:
                 source = path.read_text()
-                if "sqlalchemy" in source or "Session(" in source or "rtc_opportunities" in source:
+                if "sqlalchemy" in source or "Session(" in source or "rtc_ticket_messages" in source:
                     offenders.append(str(path))
         self.assertEqual(offenders, [])

@@ -1,90 +1,24 @@
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
-from threading import Lock
 
-import psycopg
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, delete, event, nulls_last, select, text
+from sqlalchemy import delete, nulls_last, select, text
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from api.db.engine import dispose_engines, get_engine
+from api.db.migrations import upgrade_schema
 from api.documents.postgres_documents import publication_transaction
 from api.http.customer_updates import CHANNEL
 from api.tickets.domain import (
-    Citation, CustomerMessage, Operation, Reply, Ticket, TicketContent, TicketNotFound, Triage,
+    Citation, CustomerMessage, Reply, Ticket, TicketContent, TicketNotFound, Triage,
 )
-from api.tickets.tables import MessageRecord, OperationRecord, OpportunityRecord, TicketRecord
+from api.tickets.orm import HandoffRecord, MessageRecord, OperationRecord, TicketRecord
 
-_MIGRATION_LOCK = 7492060001053
 _EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
-_engines: dict[str, Engine] = {}
-_migrated: set[str] = set()
-_guard = Lock()
-
-
-def _prepare_connection(connection, _record) -> None:
-    connection.autocommit = True
-    cursor = connection.cursor()
-    cursor.execute("SET TIME ZONE 'UTC'")
-    cursor.close()
-    connection.autocommit = False
-
-
-def _engine(database_url: str) -> Engine:
-    def connect():
-        return psycopg.connect(database_url)
-
-    with _guard:
-        engine = _engines.get(database_url)
-        if engine is None:
-            engine = create_engine(
-                "postgresql+psycopg://",
-                creator=connect,
-                pool_size=5,
-                max_overflow=10,
-                pool_pre_ping=True,
-            )
-            event.listen(engine, "connect", _prepare_connection)
-            _engines[database_url] = engine
-        return engine
 
 
 def dispose_ticket_engines() -> None:
-    with _guard:
-        engines = list(_engines.values())
-        _engines.clear()
-        _migrated.clear()
-    for engine in engines:
-        engine.dispose()
-
-
-def _alembic_config(database_url: str) -> Config:
-    root = Path(__file__).resolve().parents[1] / "db"
-    cfg = Config(str(root / "alembic.ini"))
-    cfg.set_main_option("script_location", str(root))
-    cfg.attributes["database_url"] = database_url
-    return cfg
-
-
-def _migrate(database_url: str) -> None:
-    if database_url in _migrated:
-        return
-    engine = _engine(database_url)
-    with _guard:
-        if database_url in _migrated:
-            return
-        with engine.connect() as connection:
-            connection.execute(text("SELECT pg_advisory_lock(:key)"), {"key": _MIGRATION_LOCK})
-            connection.commit()
-            try:
-                command.upgrade(_alembic_config(database_url), "head")
-            finally:
-                connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": _MIGRATION_LOCK})
-                connection.commit()
-        _migrated.add(database_url)
+    dispose_engines()
 
 
 def _driver_connection(session: Session):
@@ -122,25 +56,24 @@ def _column_values(ticket: Ticket | TicketContent) -> dict[str, object]:
     }
 
 
-def _citation_payload(reply: Reply) -> list[dict[str, str]] | None:
+def _citation_payload(reply: Reply) -> list[dict[str, str]]:
     citations = []
     if reply.citation is not None:
         citations.append(reply.citation.model_dump(mode="json"))
     citations.extend(item.model_dump(mode="json") for item in reply.additional_citations)
-    return citations or None
+    return citations
 
 
 def _customer_message(row: MessageRecord) -> CustomerMessage:
-    return CustomerMessage(body=row.body, spoken_at=row.spoken_at)
+    return CustomerMessage(body=row.body, spoken_at=row.occurred_at)
 
 
 def _reply(row: MessageRecord) -> Reply:
-    stored = row.citations or ()
-    citations = tuple(Citation.model_validate(item) for item in stored)
+    citations = tuple(Citation.model_validate(item) for item in row.citations)
     return Reply(
         body=row.body,
         author=row.author,
-        sent_at=row.sent_at,
+        sent_at=row.occurred_at,
         citation=citations[0] if citations else None,
         additional_citations=citations[1:],
     )
@@ -152,8 +85,8 @@ def _to_ticket(record: TicketRecord) -> Ticket:
         (row for row in conversation if row.kind == "customer"),
         key=lambda row: row.message_index if row.message_index is not None else 0,
     )
-    opportunity = record.opportunity
-    assigned = opportunity is not None and opportunity.owner is not None
+    handoff = record.handoff
+    assigned = handoff is not None and handoff.owner is not None
     return Ticket.model_validate({
         "id": record.id,
         "origin": "sample" if record.sample_order is not None else "live",
@@ -178,9 +111,9 @@ def _to_ticket(record: TicketRecord) -> Ticket:
             }
             for row in sorted(record.operations, key=lambda row: row.seq)
         ],
-        "handoff": {"owner": opportunity.owner} if assigned and opportunity is not None else None,
-        "confirmed_by": None if opportunity is None else opportunity.confirmed_by,
-        "withdrawn_by": None if assigned or opportunity is None else opportunity.withdrawn_by,
+        "handoff": {"owner": handoff.owner} if assigned and handoff is not None else None,
+        "confirmed_by": None if handoff is None else handoff.confirmed_by,
+        "withdrawn_by": None if assigned or handoff is None else handoff.withdrawn_by,
     })
 
 
@@ -205,10 +138,9 @@ def _same_customer(row: MessageRecord, message: CustomerMessage, index: int) -> 
         row.kind == "customer"
         and row.message_index == index
         and row.body == message.body
-        and row.spoken_at == message.spoken_at
+        and row.occurred_at == message.spoken_at
         and row.author is None
-        and row.sent_at is None
-        and not row.citations
+        and row.citations == []
     )
 
 
@@ -217,10 +149,9 @@ def _same_reply(row: MessageRecord, reply: Reply) -> bool:
         row.kind == "reply"
         and row.body == reply.body
         and row.author == reply.author
-        and row.sent_at == reply.sent_at
+        and row.occurred_at == reply.sent_at
         and row.message_index is None
-        and row.spoken_at is None
-        and (row.citations or None) == _citation_payload(reply)
+        and list(row.citations) == _citation_payload(reply)
     )
 
 
@@ -228,11 +159,12 @@ def _message_record(seq: int, kind: str, index: int, value: CustomerMessage | Re
     if kind == "customer":
         assert isinstance(value, CustomerMessage)
         return MessageRecord(
-            seq=seq, kind="customer", body=value.body, spoken_at=value.spoken_at, message_index=index,
+            seq=seq, kind="customer", body=value.body, occurred_at=value.spoken_at, message_index=index,
+            citations=[],
         )
     assert isinstance(value, Reply)
     return MessageRecord(
-        seq=seq, kind="reply", body=value.body, author=value.author, sent_at=value.sent_at,
+        seq=seq, kind="reply", body=value.body, author=value.author, occurred_at=value.sent_at,
         citations=_citation_payload(value),
     )
 
@@ -272,27 +204,9 @@ def _sync_messages(session: Session, record: TicketRecord, ticket: Ticket) -> No
         next_seq += 1
 
 
-def _same_operation(row: OperationRecord, operation: Operation) -> bool:
-    return (
-        row.kind == operation.kind
-        and row.actor == operation.actor
-        and row.at == operation.at
-        and row.engineer == operation.engineer
-    )
-
-
 def _sync_operations(record: TicketRecord, ticket: Ticket) -> None:
-    existing = list(record.operations)
-    for index, operation in enumerate(ticket.operations):
-        if index < len(existing):
-            row = existing[index]
-            if _same_operation(row, operation):
-                continue
-            row.kind = operation.kind
-            row.actor = operation.actor
-            row.at = operation.at
-            row.engineer = operation.engineer
-            continue
+    existing = len(record.operations)
+    for index, operation in enumerate(ticket.operations[existing:], existing):
         record.operations.append(OperationRecord(
             seq=index + 1,
             kind=operation.kind,
@@ -300,8 +214,6 @@ def _sync_operations(record: TicketRecord, ticket: Ticket) -> None:
             at=operation.at,
             engineer=operation.engineer,
         ))
-    for row in existing[len(ticket.operations):]:
-        record.operations.remove(row)
 
 
 def _apply_columns(record: TicketRecord, ticket: Ticket) -> None:
@@ -317,14 +229,14 @@ def _apply_opportunity(record: TicketRecord, previous: Ticket, ticket: Ticket) -
     ):
         return True
     owner = _owner(ticket)
-    current = record.opportunity
+    current = record.handoff
     if owner is not None:
         if current is not None and current.owner is not None and (
             current.owner != owner or current.confirmed_by != ticket.confirmed_by
         ):
             return False
         if current is None:
-            record.opportunity = OpportunityRecord(
+            record.handoff = HandoffRecord(
                 ticket_number=record.number,
                 owner=owner,
                 confirmed_by=ticket.confirmed_by,
@@ -345,8 +257,8 @@ def _apply_opportunity(record: TicketRecord, previous: Ticket, ticket: Ticket) -
 class PostgresTicketStore:
     def __init__(self, database_url: str) -> None:
         self._database_url = database_url
-        self._engine = _engine(database_url)
-        _migrate(database_url)
+        self._engine = get_engine(database_url)
+        upgrade_schema(self._engine)
 
     def seed(self, samples: Sequence[Ticket]) -> None:
         with Session(self._engine) as session:

@@ -1,4 +1,4 @@
-"""Ticket tables private to the Postgres adapter. Domain and HTTP do not import this module."""
+"""Ticket tables. Only the Postgres adapter imports this module."""
 
 from datetime import datetime
 
@@ -7,13 +7,9 @@ from sqlalchemy import (
     UniqueConstraint, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-_ENGINEERS = "'Maya Chen', 'Jordan Lee'"
-
-
-class Base(DeclarativeBase):
-    pass
+from api.db.base import Base
 
 
 class TicketRecord(Base):
@@ -34,14 +30,14 @@ class TicketRecord(Base):
     number: Mapped[int] = mapped_column(BigInteger, Identity(start=1043), primary_key=True)
     id: Mapped[str] = mapped_column(Text, Computed("'RTC-' || number::text", persisted=True), unique=True)
     sample_order: Mapped[int | None] = mapped_column(Integer, unique=True)
-    title: Mapped[str] = mapped_column(Text)
-    customer: Mapped[str] = mapped_column(Text)
-    credential: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    customer: Mapped[str] = mapped_column(Text, nullable=False)
+    credential: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     reply_draft: Mapped[str | None] = mapped_column(Text)
-    reply_revision: Mapped[int] = mapped_column(Integer)
-    taken_over: Mapped[bool] = mapped_column(Boolean)
+    reply_revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    taken_over: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     handed_back_by: Mapped[str | None] = mapped_column(Text)
-    awaiting_reply: Mapped[bool] = mapped_column(Boolean)
+    awaiting_reply: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     pending_reason: Mapped[str | None] = mapped_column(Text)
     triage_kind: Mapped[str | None] = mapped_column(Text)
     triage_payload: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
@@ -60,7 +56,7 @@ class TicketRecord(Base):
         order_by="OperationRecord.seq",
         lazy="selectin",
     )
-    opportunity: Mapped["OpportunityRecord | None"] = relationship(
+    handoff: Mapped["HandoffRecord | None"] = relationship(
         back_populates="ticket",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -69,17 +65,8 @@ class TicketRecord(Base):
     )
 
 
-class OpportunityRecord(Base):
-    __tablename__ = "rtc_opportunities"
-    __table_args__ = (
-        CheckConstraint(f"owner IS NULL OR owner IN ({_ENGINEERS})", name="opportunity_owner"),
-        Index(
-            "one_current_solution_engineer",
-            "ticket_number",
-            unique=True,
-            postgresql_where=text("owner IS NOT NULL"),
-        ),
-    )
+class HandoffRecord(Base):
+    __tablename__ = "rtc_handoffs"
 
     ticket_number: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("rtc_tickets.number", ondelete="CASCADE"), primary_key=True,
@@ -87,52 +74,58 @@ class OpportunityRecord(Base):
     owner: Mapped[str | None] = mapped_column(Text)
     confirmed_by: Mapped[str | None] = mapped_column(Text)
     withdrawn_by: Mapped[str | None] = mapped_column(Text)
-    ticket: Mapped[TicketRecord] = relationship(back_populates="opportunity")
+    ticket: Mapped[TicketRecord] = relationship(back_populates="handoff")
 
 
 class MessageRecord(Base):
-    __tablename__ = "rtc_messages"
+    __tablename__ = "rtc_ticket_messages"
     __table_args__ = (
-        UniqueConstraint("ticket_number", "message_index", name="customer_message_index"),
+        UniqueConstraint("ticket_number", "seq", name="ticket_message_seq"),
+        CheckConstraint("seq >= 0", name="message_seq_nonnegative"),
         CheckConstraint("kind IN ('customer', 'reply')", name="message_kind"),
-        CheckConstraint(
-            "(kind = 'customer' AND message_index IS NOT NULL AND author IS NULL"
-            " AND sent_at IS NULL AND citations IS NULL)"
-            " OR (kind = 'reply' AND message_index IS NULL AND spoken_at IS NULL)",
-            name="message_shape",
+        CheckConstraint("message_index IS NULL OR message_index >= 0", name="message_index_nonnegative"),
+        CheckConstraint("(kind = 'customer') = (message_index IS NOT NULL)", name="customer_message_index"),
+        Index(
+            "customer_message_index_key",
+            "ticket_number",
+            "message_index",
+            unique=True,
+            postgresql_where=text("message_index IS NOT NULL"),
         ),
     )
 
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     ticket_number: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("rtc_tickets.number", ondelete="CASCADE"), primary_key=True,
+        BigInteger, ForeignKey("rtc_tickets.number", ondelete="CASCADE"), nullable=False,
     )
-    seq: Mapped[int] = mapped_column(Integer, primary_key=True)
-    kind: Mapped[str] = mapped_column(Text)
-    body: Mapped[str] = mapped_column(Text)
-    spoken_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
     message_index: Mapped[int | None] = mapped_column(Integer)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
     author: Mapped[str | None] = mapped_column(Text)
-    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    citations: Mapped[list | None] = mapped_column(JSONB(none_as_null=True))
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    citations: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     ticket: Mapped[TicketRecord] = relationship(back_populates="messages")
 
 
 class OperationRecord(Base):
-    __tablename__ = "rtc_operations"
+    __tablename__ = "rtc_ticket_operations"
     __table_args__ = (
+        UniqueConstraint("ticket_number", "seq", name="ticket_operation_seq"),
+        CheckConstraint("seq >= 0", name="operation_seq_nonnegative"),
         CheckConstraint(
             "kind IN ('takeover', 'hand-back', 'confirm', 'withdraw')",
             name="operation_kind",
         ),
-        CheckConstraint(f"engineer IS NULL OR engineer IN ({_ENGINEERS})", name="operation_engineer"),
     )
 
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     ticket_number: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("rtc_tickets.number", ondelete="CASCADE"), primary_key=True,
+        BigInteger, ForeignKey("rtc_tickets.number", ondelete="CASCADE"), nullable=False,
     )
-    seq: Mapped[int] = mapped_column(Integer, primary_key=True)
-    kind: Mapped[str] = mapped_column(Text)
-    actor: Mapped[str] = mapped_column(Text)
-    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     engineer: Mapped[str | None] = mapped_column(Text)
     ticket: Mapped[TicketRecord] = relationship(back_populates="operations")
