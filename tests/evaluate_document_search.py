@@ -16,12 +16,12 @@ from dotenv import load_dotenv
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
-from api.document_search import SearchExcerpt, SectionVersion, diagnose_miss, search_with_candidates, web_corpus
-from api.inbox import Clarification, DocumentationPage
+from api.documents.document_search import SearchExcerpt, SectionVersion, diagnose_miss, search_with_candidates, web_corpus
+from api.documents.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
+from api.documents.trtc_documents import DEFAULT_INDEX, TrtcDocuments
+from api.documents.trtc_topics import candidates, is_chinese, web_sdk_version
 from api.model_analyzer import configured_analyzer
-from api.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
-from api.trtc_documents import DEFAULT_INDEX, TrtcDocuments
-from api.trtc_topics import candidates, is_chinese, web_sdk_version
+from api.tickets.domain import Clarification, DocumentationPage
 
 
 USER_SIG = "官方 Demo 要填 SDKSecretKey，但我自己接 SDK 时 enterRoom() 要的是 userSig。我本地调试应该去哪里拿 userSig，上线后又该由谁生成？"

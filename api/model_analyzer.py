@@ -7,8 +7,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from api.document_search import SearchExcerpt
-from api.inbox import AnalysisFailed, _Draft
+from api.documents.document_search import SearchExcerpt
+from api.tickets.domain import AnalysisFailed, _Draft
 
 
 _INSTRUCTIONS = """Triage a customer letter about real-time communications for a support team.

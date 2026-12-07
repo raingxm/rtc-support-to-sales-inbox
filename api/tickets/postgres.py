@@ -4,12 +4,12 @@ from datetime import datetime
 from psycopg import Connection, IsolationLevel, connect
 from psycopg.types.json import Json
 
-from api.customer_updates import CHANNEL
-from api.inbox import (
+from api.documents.postgres_documents import publication_transaction
+from api.http.customer_updates import CHANNEL
+from api.tickets.domain import (
     STOPPED_WAITING, CustomerMessage, Owner, PendingReason, Reply, Ticket, TicketContent, TicketNotFound,
     Triage,
 )
-from api.postgres_documents import publication_transaction
 
 
 _CREATE_TICKETS = """

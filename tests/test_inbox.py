@@ -10,12 +10,13 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from api.inbox import (
-    AnalysisFailed, DocumentationPage, HandbackRejected, Inbox, Letter, NotAuthenticated, Operation, QuoteRejected,
-    SAMPLES, SolutionEngineerRejected, SupportPerson, Ticket, TicketNotFound, _Draft, quote_text,
-)
-from api.main import create_app, load_local_env
+from api.http.app import create_app, load_local_env
 from api.model_analyzer import configured_analyzer
+from api.tickets.domain import (
+    AnalysisFailed, DocumentationPage, HandbackRejected, Letter, NotAuthenticated, Operation, QuoteRejected,
+    SolutionEngineerRejected, SupportPerson, Ticket, TicketNotFound, _Draft, quote_text,
+)
+from api.tickets.inbox import Inbox, SAMPLES
 
 
 SUPPORT = SupportPerson(name="Riley Cho")
@@ -1746,7 +1747,7 @@ class LocalEnvTest(TestCase):
             env_file = Path(directory) / ".env"
             env_file.write_text("OPENAI_MODEL=from-file\n", encoding="utf-8")
             with (
-                patch("api.main._ENV_FILE", env_file),
+                patch("api.http.app._ENV_FILE", env_file),
                 patch.dict(os.environ, {}, clear=True),
             ):
                 app = create_app()
