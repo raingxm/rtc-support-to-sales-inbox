@@ -78,7 +78,9 @@ def _person_for(staff: dict[str, SupportPerson], token: str) -> SupportPerson | 
 def _configured_inbox(database_url: str) -> Inbox:
     store = PostgresTicketStore(database_url) if database_url else None
     analyzer = configured_analyzer()
-    documents = configured_documents(analyzer.answer_from_documents if analyzer else None, database_url=database_url)
+    documents = configured_documents(
+        analyzer.answer_from_documents if analyzer else None, database_url=database_url,
+    ) if database_url else None
     return Inbox.open(SAMPLES, analyzer=analyzer, store=store, documents=documents)
 
 

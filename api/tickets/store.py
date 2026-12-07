@@ -1,8 +1,17 @@
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from threading import Lock
 from typing import Protocol
 
 from api.tickets.domain import Ticket, TicketContent, TicketNotFound
+
+
+@dataclass(frozen=True)
+class TicketWrite:
+    """The open PostgreSQL transaction for one ticket write."""
+
+    session: object
+    database_url: str
 
 
 class TicketStore(Protocol):
@@ -10,7 +19,7 @@ class TicketStore(Protocol):
     def list_tickets(self) -> list[Ticket]: ...
     def get(self, ticket_id: str) -> Ticket | None: ...
     def create(self, content: TicketContent) -> Ticket: ...
-    def update(self, ticket_id: str, change: Callable[[Ticket], Ticket]) -> Ticket: ...
+    def update(self, ticket_id: str, change: Callable[[Ticket, TicketWrite | None], Ticket]) -> Ticket: ...
     def delete(self, ticket_id: str) -> None: ...
 
 
@@ -46,12 +55,12 @@ class _MemoryTicketStore:
             self._tickets[ticket.id] = ticket
             return ticket
 
-    def update(self, ticket_id: str, change: Callable[[Ticket], Ticket]) -> Ticket:
+    def update(self, ticket_id: str, change: Callable[[Ticket, TicketWrite | None], Ticket]) -> Ticket:
         with self._lock:
             latest = self._tickets.get(ticket_id)
             if latest is None:
                 raise TicketNotFound(ticket_id)
-            updated = change(latest)
+            updated = change(latest, None)
             if updated is latest:
                 return latest
             return self._write_conversation(latest, updated)

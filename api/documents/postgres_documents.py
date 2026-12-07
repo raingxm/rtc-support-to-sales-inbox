@@ -1,30 +1,25 @@
-"""Official reading page storage and search for the PostgreSQL document backend."""
+"""Official reading page storage and search in PostgreSQL."""
 
-import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
-from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from math import log
-from pathlib import Path
 from threading import Lock
-from uuid import uuid4
 
-from psycopg import Connection, IsolationLevel, connect
+from psycopg import Connection, Error as PostgresError, IsolationLevel
 
+from api.db.engine import get_engine
+from api.db.migrations import upgrade_schema
 from api.documents.document_search import (
-    SdkVersion, SearchExcerpt, SectionVersion, chunk_sections, create_index, document_language, document_terms,
+    SdkVersion, SearchExcerpt, SectionVersion, chunk_sections, document_language, document_terms,
     heading_terms, query_terms, rank_excerpts,
 )
 
 
 DEFAULT_CANDIDATE_LIMIT = 96
 _ELIGIBLE_VERSION = "(minimum_version IS NULL OR minimum_version <= %s::integer[])"
-_PUBLICATION_CONNECTION: ContextVar[tuple[str, Connection] | None] = ContextVar(
-    "rtc_publication_connection", default=None,
-)
 
 
 @dataclass(frozen=True)
@@ -35,14 +30,26 @@ class _CorpusStats:
     doc_frequencies: Mapping[str, int]
 
 
-@contextmanager
-def publication_transaction(database_url: str, connection: Connection) -> Iterator[None]:
-    """Share the ticket write transaction with citation checks on the same database."""
-    token = _PUBLICATION_CONNECTION.set((database_url, connection))
-    try:
-        yield
-    finally:
-        _PUBLICATION_CONNECTION.reset(token)
+def _raise_driver_error(error: Exception) -> None:
+    """Surface the driver error. The pool wraps it before it leaves the checkout."""
+    if isinstance(error, (PostgresError, OSError, ValueError)):
+        raise error
+    seen: set[int] = set()
+    cause = error.__cause__ or error.__context__
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, (PostgresError, OSError)):
+            raise cause from error
+        cause = cause.__cause__ or cause.__context__
+    raise error
+
+
+def _driver_connection(sa_connection) -> Connection:
+    driver = getattr(sa_connection, "driver_connection", None)
+    if driver is not None:
+        return driver
+    raw = sa_connection.connection
+    return getattr(raw, "driver_connection", raw)
 
 
 def _search_vector(heading: list[str], body: list[str]) -> str:
@@ -82,6 +89,14 @@ class PostgresDocumentIndex:
         self.stats_loads = 0
 
     @property
+    def sources(self) -> tuple[str, ...]:
+        return tuple(self._sources)
+
+    @property
+    def section_versions(self) -> tuple[SectionVersion, ...]:
+        return self._rules
+
+    @property
     def candidate_limit(self) -> int:
         return self._candidate_limit
 
@@ -95,53 +110,58 @@ class PostgresDocumentIndex:
             self.initialize()
 
     def initialize(self) -> None:
-        with connect(self._database_url, connect_timeout=5) as connection:
-            connection.execute("SELECT pg_advisory_xact_lock(7492060000037)")
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS rtc_document_pages (
-                    url text PRIMARY KEY,
-                    check_started bigint NOT NULL,
-                    check_applied bigint NOT NULL DEFAULT 0,
-                    verified_at timestamptz
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS rtc_document_passages (
-                    url text NOT NULL REFERENCES rtc_document_pages(url),
-                    ordinal integer NOT NULL,
-                    section text NOT NULL,
-                    quote text NOT NULL,
-                    language text NOT NULL,
-                    minimum_version integer[],
-                    heading_terms text[] NOT NULL,
-                    body_terms text[] NOT NULL,
-                    search_vector tsvector NOT NULL,
-                    PRIMARY KEY (url, ordinal)
-                )
-            """)
-            connection.execute("""
-                CREATE INDEX IF NOT EXISTS rtc_document_passages_fts
-                ON rtc_document_passages USING GIN (search_vector)
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS rtc_document_quotes (
-                    key text NOT NULL,
-                    url text NOT NULL REFERENCES rtc_document_pages(url),
-                    quote text NOT NULL,
-                    PRIMARY KEY (key, url)
-                )
-            """)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS rtc_document_revisions (
-                    id integer PRIMARY KEY CHECK (id = 1),
-                    revision bigint NOT NULL
-                )
-            """)
+        """Apply Alembic migrations. Table definitions live in api/db/migrations."""
+        try:
+            upgrade_schema(get_engine(self._database_url))
+        except Exception as error:
+            _raise_driver_error(error)
         self._initialized = True
+
+    def _shares_ticket_write(self, session: object | None) -> Connection | None:
+        get_bind = getattr(session, "get_bind", None)
+        connect = getattr(session, "connection", None)
+        if get_bind is None or connect is None or get_bind() is not get_engine(self._database_url):
+            return None
+        connection = _driver_connection(connect())
+        if connection.closed:
+            return None
+        return connection
+
+    @contextmanager
+    def _connection(
+        self, session: object | None = None, *, repeatable_read: bool = False,
+    ) -> Iterator[Connection]:
+        shared = self._shares_ticket_write(session)
+        if shared is not None:
+            with shared.transaction():
+                yield shared
+            return
+        engine = get_engine(self._database_url)
+        try:
+            sa_connection = engine.connect()
+        except Exception as error:
+            _raise_driver_error(error)
+        try:
+            raw = _driver_connection(sa_connection)
+            try:
+                if repeatable_read:
+                    raw.isolation_level = IsolationLevel.REPEATABLE_READ
+                    raw.read_only = True
+                yield raw
+                raw.commit()
+            except Exception:
+                raw.rollback()
+                raise
+            finally:
+                if repeatable_read and not raw.closed:
+                    raw.read_only = False
+                    raw.isolation_level = IsolationLevel.READ_COMMITTED
+        finally:
+            sa_connection.close()
 
     def begin_check(self, url: str) -> int:
         self._ready()
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._connection() as connection:
             check, = connection.execute("""
                 INSERT INTO rtc_document_pages (url, check_started) VALUES (%s, 1)
                 ON CONFLICT (url) DO UPDATE SET check_started = rtc_document_pages.check_started + 1
@@ -167,7 +187,7 @@ class PostgresDocumentIndex:
             rows.append((url, ordinal, section, quote, language, list(minimum) if minimum else None,
                          heading, body, _search_vector(heading, body)))
         quotes = dict(quotes or {})
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._connection() as connection:
             applied = connection.execute("""
                 UPDATE rtc_document_pages SET check_applied = %s
                 WHERE url = %s AND check_applied < %s
@@ -199,7 +219,7 @@ class PostgresDocumentIndex:
 
     def count(self) -> int:
         self._ready()
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._connection() as connection:
             count, = connection.execute("""
                 SELECT count(*) FROM rtc_document_passages WHERE url = ANY(%s)
             """, (self._sources,)).fetchone()
@@ -207,32 +227,24 @@ class PostgresDocumentIndex:
 
     def quote_count(self) -> int:
         self._ready()
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._connection() as connection:
             count, = connection.execute("SELECT count(*) FROM rtc_document_quotes").fetchone()
         return count
 
     def curated(self, key: str, url: str) -> tuple[str, datetime] | None:
         self._ready()
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._connection() as connection:
             row = connection.execute("""
                 SELECT q.quote, p.verified_at FROM rtc_document_quotes q JOIN rtc_document_pages p USING (url)
                 WHERE q.key = %s AND q.url = %s AND p.verified_at IS NOT NULL
             """, (key, url)).fetchone()
         return None if row is None else (row[0], row[1])
 
-    @contextmanager
-    def _publication_connection(self) -> Iterator[Connection]:
-        active = _PUBLICATION_CONNECTION.get()
-        if active is not None and active[0] == self._database_url and not active[1].closed:
-            with active[1].transaction():
-                yield active[1]
-            return
-        with connect(self._database_url, connect_timeout=5) as connection:
-            yield connection
-
-    def verifies_curated(self, key: str, url: str, quote: str, verified_after: datetime) -> bool:
+    def verifies_curated(
+        self, key: str, url: str, quote: str, verified_after: datetime, session: object | None = None,
+    ) -> bool:
         self._ready()
-        with self._publication_connection() as connection:
+        with self._connection(session) as connection:
             if connection.execute("SELECT 1 FROM rtc_document_pages WHERE url = %s FOR SHARE", (url,)).fetchone() is None:
                 return False
             row = connection.execute("""
@@ -273,10 +285,8 @@ class PostgresDocumentIndex:
             return [], []
         self._ready()
         expression = " | ".join(f"'{term}'" for term in terms)
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._connection(repeatable_read=True) as connection:
             # Candidates and BM25 statistics must describe the same committed corpus revision.
-            connection.isolation_level = IsolationLevel.REPEATABLE_READ
-            connection.read_only = True
             revision, = connection.execute(
                 "SELECT COALESCE((SELECT revision FROM rtc_document_revisions WHERE id = 1), 0)"
             ).fetchone()
@@ -325,7 +335,7 @@ class PostgresDocumentIndex:
         allowed = [url for url in urls if url in self._sources] if urls else list(self._sources)
         if any(item.url in allowed and quote in item.text for item in candidates):
             return "outside top 12"
-        with connect(self._database_url, connect_timeout=5) as connection:
+        with self._connection() as connection:
             if allowed and connection.execute(f"""
                 SELECT 1 FROM rtc_document_passages
                 WHERE url = ANY(%s) AND strpos(quote, %s) > 0 AND {_ELIGIBLE_VERSION}
@@ -347,11 +357,12 @@ class PostgresDocumentIndex:
 
     def verifies(
         self, citations: Sequence[tuple[str, str]], version: SdkVersion | None, verified_after: datetime,
+        session: object | None = None,
     ) -> bool:
         self._ready()
         urls, quotes = zip(*citations, strict=True)
         distinct_urls = sorted(set(urls))
-        with self._publication_connection() as connection:
+        with self._connection(session) as connection:
             locked = connection.execute("""
                 SELECT url FROM rtc_document_pages
                 WHERE url = ANY(%s)
@@ -373,76 +384,3 @@ class PostgresDocumentIndex:
             """, (list(urls), list(quotes), self._sources, list(version) if version else None,
                   verified_after)).fetchone()
         return result
-
-    def export_to_sqlite(self, sqlite_path: Path) -> tuple[int, int]:
-        """Atomically overwrite a SQLite index with PostgreSQL's current valid quotes and passages.
-
-        Pages or quotes revoked in PostgreSQL are excluded, and original verified_at timestamps and
-        check counters are preserved so rolling back to SQLite cannot revive revoked citations.
-        """
-        self._ready()
-        with connect(self._database_url, connect_timeout=5) as connection:
-            connection.isolation_level = IsolationLevel.REPEATABLE_READ
-            connection.read_only = True
-            pages = connection.execute(
-                "SELECT url, check_started, check_applied FROM rtc_document_pages ORDER BY url"
-            ).fetchall()
-            quotes = connection.execute("""
-                SELECT q.key, q.url, q.quote, p.verified_at
-                FROM rtc_document_quotes q JOIN rtc_document_pages p USING (url)
-                WHERE p.verified_at IS NOT NULL
-                ORDER BY q.url, q.key
-            """).fetchall()
-            passages = connection.execute("""
-                SELECT p.url, p.quote, p.language, p.section, p.heading_terms, p.body_terms, pg.verified_at
-                FROM rtc_document_passages p JOIN rtc_document_pages pg USING (url)
-                WHERE pg.verified_at IS NOT NULL AND p.url = ANY(%s)
-                ORDER BY p.url, p.ordinal
-            """, (self._sources,)).fetchall()
-
-        sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = sqlite_path.with_name(f".{sqlite_path.name}.{uuid4().hex}.tmp")
-        try:
-            with closing(sqlite3.connect(temp_path)) as target:
-                with target:
-                    target.execute("""
-                        CREATE TABLE passages (
-                            key TEXT NOT NULL,
-                            url TEXT NOT NULL,
-                            quote TEXT NOT NULL,
-                            verified_at TEXT NOT NULL,
-                            PRIMARY KEY (key, url)
-                        )
-                    """)
-                    target.execute("""
-                        CREATE TABLE reading_checks (
-                            url TEXT PRIMARY KEY,
-                            started INTEGER NOT NULL,
-                            applied INTEGER NOT NULL
-                        )
-                    """)
-                    create_index(target)
-                    target.executemany("INSERT INTO reading_checks (url, started, applied) VALUES (?, ?, ?)", pages)
-                    target.executemany(
-                        "INSERT INTO passages (key, url, quote, verified_at) VALUES (?, ?, ?, ?)",
-                        [(key, url, quote, verified_at.isoformat()) for key, url, quote, verified_at in quotes],
-                    )
-                    for url, quote, language, section, h_terms, b_terms, verified_at in passages:
-                        row = target.execute(
-                            "INSERT INTO document_passages (url, quote, checked_at, language, section) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (url, quote, verified_at.isoformat(), language, section),
-                        )
-                        target.execute(
-                            "INSERT INTO document_terms (rowid, headings, terms) VALUES (?, ?, ?)",
-                            (row.lastrowid, " ".join(h_terms), " ".join(b_terms)),
-                        )
-            for suffix in ("-wal", "-shm"):
-                wal = sqlite_path.with_name(sqlite_path.name + suffix)
-                if wal.exists():
-                    wal.unlink()
-            temp_path.replace(sqlite_path)
-        finally:
-            if temp_path.exists():
-                temp_path.unlink()
-        return len(quotes), len(passages)

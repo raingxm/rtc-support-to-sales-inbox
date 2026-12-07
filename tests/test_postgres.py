@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager, contextmanager, ExitStack
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
@@ -165,29 +164,24 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 pages[auth_url] = reading_page(console_quote)
             return result
 
-        with TemporaryDirectory() as directory:
-            sqlite_path = Path(directory) / "unused.sqlite3"
-            sqlite_path.write_text("No documents imported into SQLite", encoding="utf-8")
-            with patch.dict(os.environ, {
-                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
-            }):
-                def fetch(url):
-                    return pages.get(url, ReadingPage(404))
+        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1"}):
+            def fetch(url):
+                return pages.get(url, ReadingPage(404))
 
-                importer = configured_documents(database_url=self.dsn, fetch=fetch)
-                self.assertEqual(await asyncio.to_thread(importer.reimport), 2)
-                self.assertEqual(await asyncio.to_thread(importer.reimport), 2)
-                documents = configured_documents(answer, database_url=self.dsn, fetch=fetch)
-                inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents)
-                async with self.serve(inbox=inbox) as port:
-                    with self.http_requests() as request:
-                        ticket = await asyncio.to_thread(self.open_customer_ticket, request, port, "TRTC Web", USER_SIG)
-                        customer, support = await self.read_settled_ticket(request, port, ticket)
-                        document_removed = True
-                        next_ticket = await asyncio.to_thread(
-                            self.open_customer_ticket, request, port, "TRTC Web", USER_SIG,
-                        )
-                        unanswered, pending = await self.read_settled_ticket(request, port, next_ticket)
+            importer = configured_documents(database_url=self.dsn, fetch=fetch)
+            self.assertEqual(await asyncio.to_thread(importer.reimport), 2)
+            self.assertEqual(await asyncio.to_thread(importer.reimport), 2)
+            documents = configured_documents(answer, database_url=self.dsn, fetch=fetch)
+            inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents)
+            async with self.serve(inbox=inbox) as port:
+                with self.http_requests() as request:
+                    ticket = await asyncio.to_thread(self.open_customer_ticket, request, port, "TRTC Web", USER_SIG)
+                    customer, support = await self.read_settled_ticket(request, port, ticket)
+                    document_removed = True
+                    next_ticket = await asyncio.to_thread(
+                        self.open_customer_ticket, request, port, "TRTC Web", USER_SIG,
+                    )
+                    unanswered, pending = await self.read_settled_ticket(request, port, next_ticket)
 
         reply, = customer["replies"]
         self.assertEqual(customer["messages"][0]["body"], USER_SIG)
@@ -215,30 +209,28 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
             self.assertEqual(excerpts[0].text, quote)
             return DocumentAnswer(answer=quote, evidence=[DocumentEvidence(excerpt=0, quote=quote)])
 
-        with TemporaryDirectory() as directory:
-            documents = TrtcDocuments(
-                Path(directory) / "unused.sqlite3", fetch=lambda _: page, sources=sources, section_versions=rules,
-                answer=answer, postgres=PostgresDocumentIndex(self.dsn, sources, rules),
-            )
-            await asyncio.to_thread(documents.reimport)
-            inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents)
+        documents = TrtcDocuments(
+            PostgresDocumentIndex(self.dsn, sources, rules), fetch=lambda _: page, answer=answer,
+        )
+        await asyncio.to_thread(documents.reimport)
+        inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents)
 
-            async def ask(version):
-                ticket = await inbox.submit(Letter(
-                    customer="RTC developer", body=f"How do I use receiveWhenViewVisible in Web SDK {version}?",
-                ), acknowledge=True)
-                async with asyncio.timeout(4):
-                    while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
-                        await asyncio.sleep(.02)
-                return view
+        async def ask(version):
+            ticket = await inbox.submit(Letter(
+                customer="RTC developer", body=f"How do I use receiveWhenViewVisible in Web SDK {version}?",
+            ), acknowledge=True)
+            async with asyncio.timeout(4):
+                while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
+                    await asyncio.sleep(.02)
+            return view
 
-            old = await ask("5.3.0")
-            self.assertIsNone(old.replies[0].citation)
-            self.assertEqual(inbox.get(old.id, _SUPPORT).pending.reason, "documentation-unopened")
-            self.assertEqual(calls, [])
+        old = await ask("5.3.0")
+        self.assertIsNone(old.replies[0].citation)
+        self.assertEqual(inbox.get(old.id, _SUPPORT).pending.reason, "documentation-unopened")
+        self.assertEqual(calls, [])
 
-            supported = await ask("5.4.0")
-            self.assertEqual(supported.replies[0].citation.quote, quote)
+        supported = await ask("5.4.0")
+        self.assertEqual(supported.replies[0].citation.quote, quote)
 
     async def test_postgres_serves_curated_quotes_and_full_web_corpus_without_sqlite(self):
         network_url = "https://trtc.io/document/59655"
@@ -261,79 +253,72 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 evidence=[DocumentEvidence(excerpt=idx, quote=network_quote)],
             )
 
-        with TemporaryDirectory() as directory:
-            sqlite_path = Path(directory) / "never" / "created.sqlite3"
-            with patch.dict(os.environ, {
-                "RTC_TRTC_RAG": "0", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
-            }):
-                curated_only = configured_documents(database_url=self.dsn, fetch=fetch)
-                curated_only._now = clock.now
-                self.assertEqual(await asyncio.to_thread(curated_only.reimport), 1)
-                self.assertEqual(await asyncio.to_thread(curated_only.reimport), 1)
-                pages[network_url] = ReadingPage(503)
-                with self.assertRaisesRegex(ValueError, network_url):
-                    await asyncio.to_thread(curated_only.reimport)
-                pages[network_url] = ReadingPage(
-                    200, f"<article><h2>Network quality</h2><p>{network_quote}</p></article>",
-                )
+        with patch.dict(os.environ, {"RTC_TRTC_RAG": "0"}):
+            curated_only = configured_documents(database_url=self.dsn, fetch=fetch)
+            curated_only._now = clock.now
+            self.assertEqual(await asyncio.to_thread(curated_only.reimport), 1)
+            self.assertEqual(await asyncio.to_thread(curated_only.reimport), 1)
+            pages[network_url] = ReadingPage(503)
+            with self.assertRaisesRegex(ValueError, network_url):
+                await asyncio.to_thread(curated_only.reimport)
+            pages[network_url] = ReadingPage(
+                200, f"<article><h2>Network quality</h2><p>{network_quote}</p></article>",
+            )
 
-            with patch.dict(os.environ, {
-                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
-            }):
-                documents = configured_documents(answer, database_url=self.dsn, fetch=fetch)
-                documents._now = clock.now
-                inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents, clock=clock)
+        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1"}):
+            documents = configured_documents(answer, database_url=self.dsn, fetch=fetch)
+            documents._now = clock.now
+            inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=documents, clock=clock)
 
-                async def ask(body):
-                    ticket = await inbox.submit(Letter(customer="Pilot", body=body), acknowledge=True)
-                    async with asyncio.timeout(4):
-                        while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
-                            await asyncio.sleep(.02)
-                    return ticket, view
+            async def ask(body):
+                ticket = await inbox.submit(Letter(customer="Pilot", body=body), acknowledge=True)
+                async with asyncio.timeout(4):
+                    while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
+                        await asyncio.sleep(.02)
+                return ticket, view
 
-                for case in PILOT_CASES:
-                    with self.subTest(case=case.name):
-                        ticket, view = await ask(case.question)
-                        reply, = view.replies
-                        self.assertIn(case.expected_reply, reply.body)
-                        if case.expected_quote is not None:
-                            self.assertIn(case.expected_quote, reply.citation.quote)
-                            self.assertIsNone(inbox.get(ticket.id, _SUPPORT).pending)
-                        else:
-                            self.assertIsNone(reply.citation)
-                            self.assertEqual(inbox.get(ticket.id, _SUPPORT).pending.reason, "documentation-unopened")
+            for case in PILOT_CASES:
+                with self.subTest(case=case.name):
+                    ticket, view = await ask(case.question)
+                    reply, = view.replies
+                    self.assertIn(case.expected_reply, reply.body)
+                    if case.expected_quote is not None:
+                        self.assertIn(case.expected_quote, reply.citation.quote)
+                        self.assertIsNone(inbox.get(ticket.id, _SUPPORT).pending)
+                    else:
+                        self.assertIsNone(reply.citation)
+                        self.assertEqual(inbox.get(ticket.id, _SUPPORT).pending.reason, "documentation-unopened")
 
-                _, web_view = await ask("What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?")
-                self.assertEqual(web_view.replies[0].citation.quote, network_quote)
+            _, web_view = await ask("What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?")
+            self.assertEqual(web_view.replies[0].citation.quote, network_quote)
 
-                # Runtime verification must not silently swap in changed curated wording; manual reimport does.
-                changed = JOIN.replace("1234", "9876")
-                pages[WEB_EN] = reading_page(changed, "If you need to use a string type roomId, use strRoomId.")
-                pages[WEB_ZH] = ReadingPage(404)
-                _, rejected = await ask(PILOT_CASES[6].question)
-                self.assertIsNone(rejected.replies[0].citation)
-                await asyncio.to_thread(documents.reimport)
-                _, updated = await ask(PILOT_CASES[6].question)
-                self.assertEqual(updated.replies[0].citation.quote, changed)
+            # Runtime verification must not silently swap in changed curated wording; manual reimport does.
+            changed = JOIN.replace("1234", "9876")
+            pages[WEB_EN] = reading_page(changed, "If you need to use a string type roomId, use strRoomId.")
+            pages[WEB_ZH] = ReadingPage(404)
+            _, rejected = await ask(PILOT_CASES[6].question)
+            self.assertIsNone(rejected.replies[0].citation)
+            await asyncio.to_thread(documents.reimport)
+            _, updated = await ask(PILOT_CASES[6].question)
+            self.assertEqual(updated.replies[0].citation.quote, changed)
 
-                # Temporary outage keeps the verified quote for under 48 hours, while 404 revokes it immediately.
-                pages[WEB_EN] = ReadingPage(503)
-                clock.advance(47 * 3600)
-                _, cached = await ask(PILOT_CASES[6].question)
-                self.assertEqual(cached.replies[0].citation.quote, changed)
-                clock.advance(2 * 3600)
-                _, expired = await ask(PILOT_CASES[6].question)
-                self.assertIsNone(expired.replies[0].citation)
+            # Temporary outage keeps the verified quote for under 48 hours, while 404 revokes it immediately.
+            pages[WEB_EN] = ReadingPage(503)
+            clock.advance(47 * 3600)
+            _, cached = await ask(PILOT_CASES[6].question)
+            self.assertEqual(cached.replies[0].citation.quote, changed)
+            clock.advance(2 * 3600)
+            _, expired = await ask(PILOT_CASES[6].question)
+            self.assertIsNone(expired.replies[0].citation)
 
-                pages[WEB_EN] = reading_page(changed)
-                await asyncio.to_thread(documents.reimport)
-                pages[WEB_EN] = ReadingPage(404)
-                _, gone = await ask(PILOT_CASES[6].question)
-                self.assertIsNone(gone.replies[0].citation)
-                pages[WEB_EN] = ReadingPage(503)
-                _, still_gone = await ask(PILOT_CASES[6].question)
-                self.assertIsNone(still_gone.replies[0].citation)
-                self.assertFalse(sqlite_path.exists())
+            pages[WEB_EN] = reading_page(changed)
+            await asyncio.to_thread(documents.reimport)
+            pages[WEB_EN] = ReadingPage(404)
+            _, gone = await ask(PILOT_CASES[6].question)
+            self.assertIsNone(gone.replies[0].citation)
+            pages[WEB_EN] = ReadingPage(503)
+            _, still_gone = await ask(PILOT_CASES[6].question)
+            self.assertIsNone(still_gone.replies[0].citation)
 
     async def test_two_instances_share_citation_invalidation_outage_windows_and_check_order(self):
         url = "https://trtc.io/document/59655"
@@ -352,8 +337,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
 
         def build_inbox(fetch_fn):
             docs = TrtcDocuments(
-                Path("unused.sqlite3"), fetch=fetch_fn, now=clock.now, sources=(url,), answer=answer,
-                postgres=PostgresDocumentIndex(self.dsn, (url,), ()),
+                PostgresDocumentIndex(self.dsn, (url,), ()), fetch=fetch_fn, now=clock.now, answer=answer,
             )
             return docs, Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=docs, clock=clock)
 
@@ -496,8 +480,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 return result
 
         docs_a = PausingDocuments(
-            Path("unused.sqlite3"), fetch=lambda u: pages.get(u, ReadingPage(404)),
-            now=clock.now, sources=(url,), answer=answer, postgres=index_a,
+            index_a, fetch=lambda u: pages.get(u, ReadingPage(404)), now=clock.now, answer=answer,
         )
         await asyncio.to_thread(docs_a.reimport)
         inbox_a = Inbox.open(SAMPLES, store=PausingStore(self.dsn), documents=docs_a, clock=clock)
@@ -575,10 +558,10 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         rules = (SectionVersion(url_b, "Visible Only", (5, 4, 0)),)
         at = datetime(2026, 12, 3, tzinfo=timezone.utc)
 
-        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_CANDIDATE_LIMIT": "64"}):
+        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1", "RTC_TRTC_CANDIDATE_LIMIT": "64"}):
             configured = configured_documents(database_url=self.dsn)
-            self.assertEqual(configured._postgres.candidate_limit, 64)
-        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_CANDIDATE_LIMIT": "0"}):
+            self.assertEqual(configured._index.candidate_limit, 64)
+        with patch.dict(os.environ, {"RTC_TRTC_RAG": "1", "RTC_TRTC_CANDIDATE_LIMIT": "0"}):
             with self.assertRaises(ValueError):
                 configured_documents(database_url=self.dsn)
 
@@ -648,102 +631,6 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         all_cands, top_one = index.search_with_candidates("network quality", "", "en", limit=1, candidate_limit=10)
         low_quote = next(item.text for item in all_cands if item not in top_one)
         self.assertEqual(index.diagnose_miss((url_a,), low_quote, None, all_cands), "outside top 12")
-
-    async def test_sqlite_rollback_export_preserves_tickets_and_excludes_revoked_citations(self):
-        url_keep = "https://trtc.io/document/59655"
-        url_revoke = "https://trtc.io/document/35166"
-        network_quote = "Listen for TRTC.EVENT.NETWORK_QUALITY to observe uplink and downlink quality."
-        auth_quote = "Use the TRTC console to generate a temporary UserSig during local testing."
-        pages = reading_pages()
-        pages[url_keep] = ReadingPage(200, f"<article><h2>Network</h2><p>{network_quote}</p></article>")
-        pages[url_revoke] = ReadingPage(200, f"<article><h2>UserSig</h2><p>{auth_quote}</p></article>")
-        clock = _Clock()
-
-        def fetch(url):
-            return pages.get(url, ReadingPage(404))
-
-        def answer(messages, excerpts):
-            target = network_quote if "NETWORK_QUALITY" in messages[-1] else auth_quote
-            idx = next((i for i, item in enumerate(excerpts) if target in item.text), None)
-            if idx is None:
-                return DocumentAnswer(answer=None, evidence=[])
-            return DocumentAnswer(answer=target, evidence=[DocumentEvidence(excerpt=idx, quote=target)])
-
-        async def ask(inbox, body):
-            ticket = await inbox.submit(Letter(customer="Cutover", body=body), acknowledge=True)
-            async with asyncio.timeout(4):
-                while (view := inbox.open_customer(ticket.id, ticket.credential)).awaiting_reply:
-                    await asyncio.sleep(.02)
-            return ticket, view
-
-        with TemporaryDirectory() as directory:
-            sqlite_path = Path(directory) / "passages.sqlite3"
-            # 1. Pre-cutover SQLite holds valid curated and searchable quotes on disk.
-            with patch.dict(os.environ, {
-                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "sqlite", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
-            }):
-                pre_sqlite = configured_documents(answer, database_url=self.dsn, fetch=fetch)
-                pre_sqlite._now = clock.now
-                await asyncio.to_thread(pre_sqlite.reimport)
-
-            # 2. Cut over to PostgreSQL at T0 and publish a cited reply on a persisted ticket.
-            with patch.dict(os.environ, {
-                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "postgres", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
-            }):
-                pg_docs = configured_documents(answer, database_url=self.dsn, fetch=fetch)
-                pg_docs._now = clock.now
-                await asyncio.to_thread(pg_docs.reimport)
-                pg_inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=pg_docs, clock=clock)
-                saved_ticket, saved_view = await ask(pg_inbox, "How do I get a temporary UserSig in Web SDK v5?")
-                self.assertEqual(saved_view.replies[0].citation.quote, auth_quote)
-
-                # 3. Ten hours later, url_revoke becomes 404 and WEB_EN removes JOIN in PostgreSQL,
-                # while stale sqlite_path on disk still had both quotes from pre-cutover.
-                clock.advance(10 * 3600)
-                pages[url_revoke] = ReadingPage(404)
-                pages[WEB_EN] = ReadingPage(200, "<article><p>Removed entry example</p></article>")
-                pages[WEB_ZH] = ReadingPage(404)
-                _, revoked_pg = await ask(pg_inbox, "How do I get a temporary UserSig in Web SDK v5?")
-                self.assertIsNone(revoked_pg.replies[0].citation)
-                _, revoked_curated_pg = await ask(pg_inbox, PILOT_CASES[6].question)
-                self.assertIsNone(revoked_curated_pg.replies[0].citation)
-
-                # 4. During a total upstream 503 outage, export PostgreSQL's current valid state to SQLite.
-                for key in list(pages):
-                    pages[key] = ReadingPage(503)
-                exported_quotes, exported_sections = await asyncio.to_thread(
-                    pg_docs._postgres.export_to_sqlite, sqlite_path,
-                )
-                self.assertGreater(exported_quotes, 0)
-                self.assertEqual(exported_sections, 1)
-
-            # 5. Roll back to SQLite: existing tickets/replies survive, revoked quotes stay revoked,
-            # and unrevoked quotes retain their original T0 verified_at timestamp rather than resetting 48h.
-            with patch.dict(os.environ, {
-                "RTC_TRTC_RAG": "1", "RTC_TRTC_DOC_BACKEND": "sqlite", "RTC_TRTC_DOC_INDEX": str(sqlite_path),
-            }):
-                rb_docs = configured_documents(answer, database_url=self.dsn, fetch=fetch)
-                rb_docs._now = clock.now
-                rb_inbox = Inbox.open(SAMPLES, store=PostgresTicketStore(self.dsn), documents=rb_docs, clock=clock)
-
-                kept = rb_inbox.open_customer(saved_ticket.id, saved_ticket.credential)
-                self.assertEqual(kept.replies[0].citation.quote, auth_quote)
-                self.assertEqual(rb_inbox.get(saved_ticket.id, _SUPPORT).replies, kept.replies)
-
-                _, after_rb_auth = await ask(rb_inbox, "How do I get a temporary UserSig in Web SDK v5?")
-                self.assertIsNone(after_rb_auth.replies[0].citation)
-                _, after_rb_curated = await ask(rb_inbox, PILOT_CASES[6].question)
-                self.assertIsNone(after_rb_curated.replies[0].citation)
-
-                # T0 + 47h59m (37h59m after rollback): url_keep is still under 48h from T0.
-                clock.advance(37 * 3600 + 59 * 60)
-                _, still_fresh = await ask(rb_inbox, "What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?")
-                self.assertEqual(still_fresh.replies[0].citation.quote, network_quote)
-
-                # T0 + 48h01m: expires on schedule from T0.
-                clock.advance(2 * 60)
-                _, now_expired = await ask(rb_inbox, "What does TRTC.EVENT.NETWORK_QUALITY report in Web SDK v5?")
-                self.assertIsNone(now_expired.replies[0].citation)
 
     def assert_event(self, response, name):
         frame = response.readline() + response.readline() + response.readline()
@@ -1183,14 +1070,22 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
                 """
             ).fetchone()
             revision = connection.execute("SELECT version_num FROM alembic_version").fetchall()
+            document_index = connection.execute(
+                """
+                SELECT indexdef FROM pg_indexes
+                WHERE schemaname = current_schema() AND indexname = 'rtc_document_passages_fts'
+                """
+            ).fetchone()
 
         self.assertTrue(
-            {"rtc_tickets", "rtc_handoffs", "rtc_ticket_messages", "rtc_ticket_operations", "alembic_version"} <= tables
+            {
+                "rtc_tickets", "rtc_handoffs", "rtc_ticket_messages", "rtc_ticket_operations", "alembic_version",
+                "rtc_document_pages", "rtc_document_passages", "rtc_document_quotes", "rtc_document_revisions",
+            } <= tables
         )
-        self.assertFalse(tables & {
-            "rtc_opportunities", "rtc_messages", "rtc_operations",
-            "rtc_document_pages", "rtc_document_passages", "rtc_document_quotes",
-        })
+        self.assertFalse(tables & {"rtc_opportunities", "rtc_messages", "rtc_operations"})
+        self.assertIsNotNone(document_index)
+        self.assertIn("using gin", document_index[0].lower())
         self.assertNotIn("content", ticket_columns)
         self.assertEqual(ticket_columns, {
             "number", "id", "sample_order", "title", "customer", "credential", "reply_draft", "reply_revision",
@@ -1212,7 +1107,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertIn("RTC-", generated_id[1])
         self.assertIsNotNone(message_index)
         self.assertIn("message_index IS NOT NULL", message_index[0])
-        self.assertEqual(revision, [("0001_relational_tickets",)])
+        self.assertEqual(revision, [("0002_public_documents",)])
 
     async def test_deleting_a_ticket_removes_its_conversation_opportunity_and_operations(self) -> None:
         store = PostgresTicketStore(self.dsn)

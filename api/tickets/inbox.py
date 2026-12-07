@@ -13,7 +13,7 @@ from api.tickets.domain import (
     QuoteRejected, Reply, SolutionEngineerRejected, SupportPerson, Ticket, TicketContent, TicketNotFound, Triage,
     _Draft, _SampleTriage, _check, _redacted_messages, _same_credential, _title_from_message, _transcript,
 )
-from api.tickets.store import TicketStore, _MemoryTicketStore
+from api.tickets.store import TicketStore, TicketWrite, _MemoryTicketStore
 
 
 class _SampleRecord(BaseModel):
@@ -37,7 +37,7 @@ class _Documents(Protocol):
 class TurnDocuments(Protocol):
     async def open_turn(self, messages: Sequence[str]) -> DocumentationPage | Clarification | None: ...
 
-    def can_publish(self, page: DocumentationPage, now: datetime) -> bool: ...
+    def can_publish(self, page: DocumentationPage, now: datetime, session: object = None) -> bool: ...
 
 
 class _Settled(NamedTuple):
@@ -150,7 +150,7 @@ class Inbox:
         await asyncio.to_thread(
             self._store.update,
             started.id,
-            lambda latest: latest.with_analysis(started, triage, draft.title, None, late=False),
+            lambda latest, _write: latest.with_analysis(started, triage, draft.title, None, late=False),
         )
 
     async def _attempt(self, started: Ticket, *, customer: bool, check_documents: bool) -> _Settled:
@@ -165,7 +165,7 @@ class Inbox:
 
     async def _stop(self, started: Ticket) -> Ticket:
         return self._present(await asyncio.to_thread(
-            self._store.update, started.id, lambda latest: latest.stop_waiting(started),
+            self._store.update, started.id, lambda latest, _write: latest.stop_waiting(started),
         ))
 
     def _remaining_wait(self, ticket: Ticket) -> float:
@@ -174,11 +174,12 @@ class Inbox:
         return max(0, self._wait_limit - elapsed)
 
     async def _land_analysis(self, started: Ticket, settled: _Settled, *, late: bool) -> Ticket:
-        def publication() -> tuple[Reply | None, PendingReason | None]:
+        def publication(write: TicketWrite | None) -> tuple[Reply | None, PendingReason | None]:
             page = settled.page
             documents = self._documents
+            session = None if write is None else write.session
             if isinstance(page, DocumentationPage) and (
-                not isinstance(documents, TurnDocuments) or documents.can_publish(page, self._now())
+                not isinstance(documents, TurnDocuments) or documents.can_publish(page, self._now(), session)
             ):
                 return self._timed_reply(_quoted_reply(page)), None
             if not late and started.awaiting_reply and self._remaining_wait(started) == 0:
@@ -189,8 +190,10 @@ class Inbox:
                 return self._timed_reply(Reply(body=_cannot_answer(started.messages))), DOCUMENTATION_UNOPENED
             return None, None
 
-        def change(latest: Ticket) -> Ticket:
-            return latest.with_analysis(started, settled.triage, settled.title, publication, late=late)
+        def change(latest: Ticket, write: TicketWrite | None) -> Ticket:
+            return latest.with_analysis(
+                started, settled.triage, settled.title, lambda: publication(write), late=late,
+            )
 
         return self._present(await asyncio.to_thread(self._store.update, started.id, change))
 
@@ -327,7 +330,7 @@ class Inbox:
             raise AnalysisUnavailable
         prior_draft: str | None = None
 
-        def add_message(latest: Ticket) -> Ticket:
+        def add_message(latest: Ticket, _write: TicketWrite | None) -> Ticket:
             nonlocal prior_draft
             prior_draft = latest.reply_draft
             return latest.with_customer_message(
@@ -344,7 +347,8 @@ class Inbox:
             return await self._resolve(saved)
         except QuoteRejected:
             await asyncio.to_thread(
-                self._store.update, saved.id, lambda latest: latest.without_rejected_message(saved, prior_draft),
+                self._store.update, saved.id,
+                lambda latest, _write: latest.without_rejected_message(saved, prior_draft),
             )
             raise
 
@@ -362,7 +366,7 @@ class Inbox:
         confirmed_by = person.name
         at = self._now()
         return self._present(self._store.update(
-            ticket_id, lambda ticket: ticket.assign_handoff(owner, confirmed_by, at),
+            ticket_id, lambda ticket, _write: ticket.assign_handoff(owner, confirmed_by, at),
         ))
 
     def withdraw_handoff(self, ticket_id: str, *, person: SupportPerson | None = None) -> Ticket:
@@ -370,7 +374,7 @@ class Inbox:
         withdrawn_by = person.name
         at = self._now()
         return self._present(self._store.update(
-            ticket_id, lambda ticket: ticket.withdraw_handoff(withdrawn_by, at),
+            ticket_id, lambda ticket, _write: ticket.withdraw_handoff(withdrawn_by, at),
         ))
 
     def hand_back(self, ticket_id: str, *, person: SupportPerson | None = None) -> Ticket:
@@ -378,7 +382,7 @@ class Inbox:
         handed_back_by = person.name
         at = self._now()
         return self._present(self._store.update(
-            ticket_id, lambda ticket: ticket.hand_back(handed_back_by, at),
+            ticket_id, lambda ticket, _write: ticket.hand_back(handed_back_by, at),
         ))
 
     def reply(
@@ -391,7 +395,7 @@ class Inbox:
     ) -> Ticket:
         reply = self._timed_reply(Reply(body=body, author=_signed_in(person).name))
         return self._present(self._store.update(
-            ticket_id, lambda ticket: ticket.with_support_reply(reply, expected_revision),
+            ticket_id, lambda ticket, _write: ticket.with_support_reply(reply, expected_revision),
         ))
 
 

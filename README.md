@@ -56,7 +56,7 @@ A customer returns through that ticket address. The address contains a credentia
 
 Document replies for this pilot do not need `OPENAI_API_KEY`. If you set a model key, the API still uses it for internal triage.
 
-The API stores checked passages in `.rtc-docs/passages.sqlite3`.
+Checked passages live in PostgreSQL with the tickets. Set `DATABASE_URL` before asking a question that needs a documentation reply.
 
 To search more official Web SDK pages, set `RTC_TRTC_RAG=1` and `OPENAI_API_KEY`. Run `.venv/bin/python -m api.documents.trtc_documents --web-corpus`. Restart FastAPI.
 
@@ -80,7 +80,7 @@ Set `DATABASE_URL` to a PostgreSQL database. For a local database named `rtc_inb
 DATABASE_URL=postgresql://rtc_inbox:local_password@127.0.0.1:5432/rtc_inbox
 ```
 
-The database user needs permission to create tables in the target schema. Restart FastAPI. It creates the workbench tables and inserts the three samples if they are missing. New tickets, original text, quote positions, and confirmed handoffs remain after a restart. A repeated confirmation returns the owner saved first.
+The database user needs permission to create tables in the target schema. Restart FastAPI. It creates the workbench tables, the public-document tables, and inserts the three samples if they are missing. New tickets, original text, quote positions, confirmed handoffs, and checked passages remain after a restart. A repeated confirmation returns the owner saved first.
 
 ## Check the workbench
 
@@ -92,4 +92,6 @@ To run the Python tests, set `RTC_TEST_DATABASE_URL` to a development database w
 .venv/bin/python -m unittest discover -s tests -p "test_*.py"
 ```
 
-To exercise the event stream against two API processes, set `RTC_PLAYWRIGHT_DATABASE_URL` to an empty disposable PostgreSQL database. Then run `npm run verify`. Playwright starts the second API on port 8101. The API fixtures create tables and leave their test rows in that database.
+Document checks in `npm run verify` need PostgreSQL. Set `RTC_TEST_DATABASE_URL` or `DATABASE_URL` when the event-stream database is unset. The fixture keeps those passages in an isolated schema.
+
+To exercise the event stream against two API processes, set `RTC_PLAYWRIGHT_DATABASE_URL` to an empty disposable PostgreSQL database. Then run `npm run verify`. Playwright starts the second API on port 8101. Both API processes share that database for tickets and public documents, and leave their test rows there.

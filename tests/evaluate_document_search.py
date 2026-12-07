@@ -1,11 +1,10 @@
-"""Compare and evaluate evidence recall, candidate caps, latency, and answers over TRTC Web SDK docs."""
+"""Evaluate evidence recall, candidate caps, latency, and answers over TRTC Web SDK docs."""
 
 import argparse
 import asyncio
 import os
-import sqlite3
 from collections.abc import Iterator, Sequence
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
@@ -16,9 +15,9 @@ from dotenv import load_dotenv
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
-from api.documents.document_search import SearchExcerpt, SectionVersion, diagnose_miss, search_with_candidates, web_corpus
+from api.documents.document_search import SearchExcerpt, SectionVersion, web_corpus
 from api.documents.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
-from api.documents.trtc_documents import DEFAULT_INDEX, TrtcDocuments
+from api.documents.trtc_documents import TrtcDocuments
 from api.documents.trtc_topics import candidates, is_chinese, web_sdk_version
 from api.model_analyzer import configured_analyzer
 from api.tickets.domain import Clarification, DocumentationPage
@@ -114,12 +113,12 @@ def _isolated_schema(database_url: str) -> Iterator[str]:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
 
 
-def stage_sqlite_into_postgres(
-    sqlite_path: Path, dsn: str, sources: Sequence[str], rules: Sequence[SectionVersion], *, scale_factor: int = 1,
+def stage_corpus(
+    source_dsn: str, dsn: str, sources: Sequence[str], rules: Sequence[SectionVersion], *, scale_factor: int = 1,
 ) -> tuple[PostgresDocumentIndex, list[str]]:
-    with closing(sqlite3.connect(sqlite_path)) as sqlite_conn:
-        rows = sqlite_conn.execute(
-            "SELECT url, section, quote FROM document_passages ORDER BY url, id"
+    with connect(source_dsn, connect_timeout=5) as source:
+        rows = source.execute(
+            "SELECT url, section, quote FROM rtc_document_passages ORDER BY url, ordinal"
         ).fetchall()
     by_url: dict[str, list[tuple[str, list[str]]]] = {}
     for url, section, quote in rows:
@@ -271,13 +270,9 @@ def _percentile(values: Sequence[float], q: float) -> float:
 
 
 def main() -> None:
-    load_dotenv(DEFAULT_INDEX.parents[1] / ".env", override=False)
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--index", type=Path, help="SQLite index file.")
-    parser.add_argument("--backend", choices=("sqlite", "postgres", "both"), default="sqlite")
     parser.add_argument("--database-url", default="", help="PostgreSQL URL (defaults to DATABASE_URL).")
-    parser.add_argument("--stage-from-index", action="store_true",
-                        help="Stage the SQLite corpus into an isolated PostgreSQL schema for exact comparison.")
     parser.add_argument("--candidate-limits", default="",
                         help="Comma-separated candidate caps to sweep (e.g. 12,24,48,96,128).")
     parser.add_argument("--scale-factors", default="",
@@ -288,144 +283,96 @@ def main() -> None:
 
     sources, rules = web_corpus()
     items = baseline_cases()
-    holdouts = holdout_cases() if args.include_holdouts or args.backend in {"postgres", "both"} else []
+    holdouts = holdout_cases() if args.include_holdouts else []
     caps = [int(item) for item in args.candidate_limits.split(",") if item.strip()] or [DEFAULT_CANDIDATE_LIMIT]
     misses = 0
+    db_url = args.database_url.strip() or os.getenv("DATABASE_URL", "").strip() or os.getenv("RTC_TEST_DATABASE_URL", "").strip()
+    if not db_url:
+        parser.error("--database-url, DATABASE_URL, or RTC_TEST_DATABASE_URL is required.")
 
-    if args.backend in {"sqlite", "both"}:
-        sqlite_index = args.index or DEFAULT_INDEX
-        if not sqlite_index.is_file():
-            parser.error("Import the Web SDK corpus into SQLite first or pass --index.")
-        with closing(sqlite3.connect(sqlite_index)) as connection:
-            _, sqlite_misses, sqlite_lat = _evaluate_suite(
-                "SQLite FTS5 BM25 (15 baseline)", items,
-                lambda q, prev, lang, ver, cap: search_with_candidates(
-                    connection, q, prev, lang, sources=sources, version=ver, section_versions=rules,
-                    candidate_limit=cap,
+    @contextmanager
+    def open_pg_index(scale: int = 1) -> Iterator[PostgresDocumentIndex]:
+        with _isolated_schema(db_url) as dsn:
+            pg_idx, _ = stage_corpus(db_url, dsn, sources, rules, scale_factor=scale)
+            if pg_idx.count() == 0:
+                parser.error("Import the Web SDK corpus into PostgreSQL before evaluating.")
+            yield pg_idx
+
+    with open_pg_index(1) as pg_index:
+        for cap in caps:
+            pg_hits, pg_misses, pg_lat = _evaluate_suite(
+                "PostgreSQL FTS + BM25 (15 baseline)", items,
+                lambda q, prev, lang, ver, c: pg_index.search_with_candidates(
+                    q, prev, lang, version=ver, candidate_limit=c,
                 ),
-                lambda urls, phrase, ver, cands: diagnose_miss(
-                    connection, urls, phrase, ver, rules, sources, cands,
+                pg_index.diagnose_miss,
+                candidate_limit=cap,
+            )
+            print(
+                f"PostgreSQL cap={cap}: complete={pg_hits}/{len(items)} "
+                f"(missing items={pg_misses}), stats_loads={pg_index.stats_loads}, "
+                f"p50={median(pg_lat):.2f}ms p95={_percentile(pg_lat, 0.95):.2f}ms max={max(pg_lat):.2f}ms"
+            )
+            if cap == DEFAULT_CANDIDATE_LIMIT:
+                misses += pg_misses
+        if holdouts:
+            holdout_hits, holdout_misses, holdout_lat = _evaluate_suite(
+                "PostgreSQL FTS + BM25 (4 untuned holdouts)", holdouts,
+                lambda q, prev, lang, ver, c: pg_index.search_with_candidates(
+                    q, prev, lang, version=ver, candidate_limit=c,
                 ),
+                pg_index.diagnose_miss,
                 candidate_limit=DEFAULT_CANDIDATE_LIMIT,
             )
-            misses += sqlite_misses
-            if holdouts:
-                _evaluate_suite(
-                    "SQLite FTS5 BM25 (4 untuned holdouts)", holdouts,
-                    lambda q, prev, lang, ver, cap: search_with_candidates(
-                        connection, q, prev, lang, sources=sources, version=ver, section_versions=rules,
-                        candidate_limit=cap,
-                    ),
-                    lambda urls, phrase, ver, cands: diagnose_miss(
-                        connection, urls, phrase, ver, rules, sources, cands,
-                    ),
-                    candidate_limit=DEFAULT_CANDIDATE_LIMIT,
-                )
-            old_version = (5, 3, 0)
-            _, old_results = search_with_candidates(
-                connection, TILES_OLD_QUESTION, "", "en", sources=sources,
-                version=web_sdk_version([TILES_OLD_QUESTION]), section_versions=rules,
-            )
-            leaked = any(rule.covers(item.url, item.section) for rule in rules if rule.minimum > old_version
-                         for item in old_results)
             print(
-                f"SQLite 5.3.x check: {'old-version leak' if leaked else '5.4.0 instructions excluded'} | "
-                f"p50={median(sqlite_lat):.2f}ms p95={_percentile(sqlite_lat, 0.95):.2f}ms"
+                f"PostgreSQL holdouts (cap={DEFAULT_CANDIDATE_LIMIT}): complete={holdout_hits}/{len(holdouts)} "
+                f"(missing items={holdout_misses}), p50={median(holdout_lat):.2f}ms p95={_percentile(holdout_lat, 0.95):.2f}ms"
             )
-            misses += leaked
+        old_version = (5, 3, 0)
+        old_results = pg_index.search(
+            TILES_OLD_QUESTION, "", "en", version=web_sdk_version([TILES_OLD_QUESTION]),
+        )
+        leaked = any(rule.covers(item.url, item.section) for rule in rules if rule.minimum > old_version
+                     for item in old_results)
+        signed_ok = _check_signed_error_code_separation(db_url)
+        print(
+            f"PostgreSQL counterexamples: 5.3.x={'leak' if leaked else 'excluded'}, "
+            f"-3301 vs 3301={'separated' if signed_ok else 'confused'}"
+        )
+        misses += leaked + (not signed_ok)
 
-    if args.backend in {"postgres", "both"}:
-        db_url = args.database_url.strip() or os.getenv("DATABASE_URL", "").strip() or os.getenv("RTC_TEST_DATABASE_URL", "").strip()
-        if not db_url:
-            parser.error("--database-url or DATABASE_URL is required for PostgreSQL evaluation.")
-
-        @contextmanager
-        def open_pg_index(scale: int = 1) -> Iterator[PostgresDocumentIndex]:
-            if args.stage_from_index or scale > 1:
-                sqlite_index = args.index or DEFAULT_INDEX
-                if not sqlite_index.is_file():
-                    parser.error("--stage-from-index and --scale-factors require --index.")
-                with _isolated_schema(db_url) as dsn:
-                    pg_idx, _ = stage_sqlite_into_postgres(sqlite_index, dsn, sources, rules, scale_factor=scale)
-                    yield pg_idx
-            else:
-                yield PostgresDocumentIndex(db_url, sources, rules)
-
-        with open_pg_index(1) as pg_index:
-            for cap in caps:
-                pg_hits, pg_misses, pg_lat = _evaluate_suite(
-                    "PostgreSQL FTS + BM25 (15 baseline)", items,
-                    lambda q, prev, lang, ver, c: pg_index.search_with_candidates(
-                        q, prev, lang, version=ver, candidate_limit=c,
-                    ),
-                    pg_index.diagnose_miss,
-                    candidate_limit=cap,
-                )
-                print(
-                    f"PostgreSQL cap={cap}: complete={pg_hits}/{len(items)} "
-                    f"(missing items={pg_misses}), stats_loads={pg_index.stats_loads}, "
-                    f"p50={median(pg_lat):.2f}ms p95={_percentile(pg_lat, 0.95):.2f}ms max={max(pg_lat):.2f}ms"
-                )
-                if cap == DEFAULT_CANDIDATE_LIMIT:
-                    misses += pg_misses
-            if holdouts:
-                holdout_hits, holdout_misses, holdout_lat = _evaluate_suite(
-                    "PostgreSQL FTS + BM25 (4 untuned holdouts)", holdouts,
-                    lambda q, prev, lang, ver, c: pg_index.search_with_candidates(
-                        q, prev, lang, version=ver, candidate_limit=c,
-                    ),
-                    pg_index.diagnose_miss,
-                    candidate_limit=DEFAULT_CANDIDATE_LIMIT,
-                )
-                print(
-                    f"PostgreSQL holdouts (cap={DEFAULT_CANDIDATE_LIMIT}): complete={holdout_hits}/{len(holdouts)} "
-                    f"(missing items={holdout_misses}), p50={median(holdout_lat):.2f}ms p95={_percentile(holdout_lat, 0.95):.2f}ms"
-                )
-            old_version = (5, 3, 0)
-            old_results = pg_index.search(
-                TILES_OLD_QUESTION, "", "en", version=web_sdk_version([TILES_OLD_QUESTION]),
-            )
-            leaked = any(rule.covers(item.url, item.section) for rule in rules if rule.minimum > old_version
-                         for item in old_results)
-            signed_ok = _check_signed_error_code_separation(db_url)
-            print(
-                f"PostgreSQL counterexamples: 5.3.x={'leak' if leaked else 'excluded'}, "
-                f"-3301 vs 3301={'separated' if signed_ok else 'confused'}"
-            )
-            misses += leaked + (not signed_ok)
-
-        scales = [int(item) for item in args.scale_factors.split(",") if item.strip()]
-        if scales:
-            print("\n=== Corpus Scale & Candidate Cap Benchmark ===")
-            all_queries = [*items, *holdouts]
-            for scale in scales:
-                with open_pg_index(scale) as scaled_index:
-                    section_count = scaled_index.count()
-                    for cap in caps:
-                        cand_complete = top_complete = 0
-                        warm_ms: list[float] = []
-                        # First query warms the corpus-revision BM25 statistics cache.
-                        t0 = perf_counter()
-                        scaled_index.search(all_queries[0][1], all_queries[0][2], "zh", candidate_limit=cap)
-                        cold_ms = (perf_counter() - t0) * 1000.0
-                        for _, latest, previous, criteria in all_queries:
-                            context = [previous, latest] if previous else [latest]
-                            version = web_sdk_version(context)
-                            language = "zh" if is_chinese(latest) else "en"
-                            t1 = perf_counter()
-                            raw_cands, top12 = scaled_index.search_with_candidates(
-                                latest, previous, language, version=version, candidate_limit=cap,
-                            )
-                            warm_ms.append((perf_counter() - t1) * 1000.0)
-                            cand_complete += all(_rank(raw_cands, urls, p) is not None for urls, p in criteria)
-                            top_complete += all(_rank(top12, urls, p) is not None for urls, p in criteria)
-                        print(
-                            f"scale={scale:>2}x ({section_count:>4} sections) cap={cap:>3}: "
-                            f"in_candidates={cand_complete}/{len(all_queries)} "
-                            f"in_top12={top_complete}/{len(all_queries)} "
-                            f"cold={cold_ms:.2f}ms warm_p50={median(warm_ms):.2f}ms "
-                            f"warm_p95={_percentile(warm_ms, 0.95):.2f}ms warm_max={max(warm_ms):.2f}ms"
+    scales = [int(item) for item in args.scale_factors.split(",") if item.strip()]
+    if scales:
+        print("\n=== Corpus Scale & Candidate Cap Benchmark ===")
+        all_queries = [*items, *holdouts]
+        for scale in scales:
+            with open_pg_index(scale) as scaled_index:
+                section_count = scaled_index.count()
+                for cap in caps:
+                    cand_complete = top_complete = 0
+                    warm_ms: list[float] = []
+                    # First query warms the corpus-revision BM25 statistics cache.
+                    t0 = perf_counter()
+                    scaled_index.search(all_queries[0][1], all_queries[0][2], "zh", candidate_limit=cap)
+                    cold_ms = (perf_counter() - t0) * 1000.0
+                    for _, latest, previous, criteria in all_queries:
+                        context = [previous, latest] if previous else [latest]
+                        version = web_sdk_version(context)
+                        language = "zh" if is_chinese(latest) else "en"
+                        t1 = perf_counter()
+                        raw_cands, top12 = scaled_index.search_with_candidates(
+                            latest, previous, language, version=version, candidate_limit=cap,
                         )
+                        warm_ms.append((perf_counter() - t1) * 1000.0)
+                        cand_complete += all(_rank(raw_cands, urls, p) is not None for urls, p in criteria)
+                        top_complete += all(_rank(top12, urls, p) is not None for urls, p in criteria)
+                    print(
+                        f"scale={scale:>2}x ({section_count:>4} sections) cap={cap:>3}: "
+                        f"in_candidates={cand_complete}/{len(all_queries)} "
+                        f"in_top12={top_complete}/{len(all_queries)} "
+                        f"cold={cold_ms:.2f}ms warm_p50={median(warm_ms):.2f}ms "
+                        f"warm_p95={_percentile(warm_ms, 0.95):.2f}ms warm_max={max(warm_ms):.2f}ms"
+                    )
 
     if misses:
         parser.exit(1, f"Missing {misses} required evidence items or counterexamples.\n")
@@ -434,19 +381,10 @@ def main() -> None:
         analyzer = configured_analyzer()
         if analyzer is None:
             parser.error("--live-answers requires a configured model key.")
-        if args.backend == "postgres":
-            db_url = args.database_url.strip() or os.getenv("DATABASE_URL", "").strip()
-            pg_index = PostgresDocumentIndex(db_url, sources, rules)
-            doc_source = TrtcDocuments(
-                args.index or DEFAULT_INDEX, sources=sources, section_versions=rules,
-                answer=analyzer.answer_from_documents, postgres=pg_index,
-            )
-        else:
-            doc_source = TrtcDocuments(
-                args.index or DEFAULT_INDEX, sources=sources, section_versions=rules,
-                answer=analyzer.answer_from_documents,
-            )
-        answer_misses = asyncio.run(evaluate_answers(doc_source, include_holdouts=args.include_holdouts))
+        with _isolated_schema(db_url) as dsn:
+            pg_index, _ = stage_corpus(db_url, dsn, sources, rules)
+            doc_source = TrtcDocuments(pg_index, answer=analyzer.answer_from_documents)
+            answer_misses = asyncio.run(evaluate_answers(doc_source, include_holdouts=args.include_holdouts))
         if answer_misses:
             parser.exit(1, f"{answer_misses} cases answered or abstained unexpectedly.\n")
 

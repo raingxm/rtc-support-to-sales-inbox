@@ -1,11 +1,16 @@
 import asyncio
-import tempfile
+import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from threading import Event
+from unittest import skipUnless
+from uuid import uuid4
+
+from psycopg import connect, sql
+from psycopg.conninfo import make_conninfo
 
 from api.documents.document_search import SectionVersion
+from api.documents.postgres_documents import PostgresDocumentIndex
 from api.documents.trtc_documents import ReadingPage, TrtcDocuments
 from api.documents.trtc_topics import PASSAGES, candidates
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
@@ -15,6 +20,7 @@ from tests.trtc_pilot_cases import CASES
 from tests.trtc_reading_pages import JOIN, WEB_EN, WEB_ZH, reading_page, reading_pages
 
 
+@skipUnless(os.getenv("RTC_TEST_DATABASE_URL"), "set RTC_TEST_DATABASE_URL to run against PostgreSQL")
 class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
     person = SupportPerson(name="Riley")
 
@@ -58,13 +64,29 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(inbox.get(ticket.id, self.person).pending)
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.index = Path(directory.name) / "pilot.sqlite3"
+        database_url = os.environ["RTC_TEST_DATABASE_URL"]
+        self.schema = sql.Identifier(f"rtc_test_{uuid4().hex}")
+        with connect(database_url) as connection:
+            connection.execute(sql.SQL("CREATE SCHEMA {}").format(self.schema))
+        self.addCleanup(self.drop_test_schema)
+        self.dsn = make_conninfo(database_url, options=f"-c search_path={self.schema.as_string()}")
         self.pages = reading_pages()
         self.now_at = datetime(2026, 11, 19, tzinfo=timezone.utc)
-        self.docs = TrtcDocuments(self.index, fetch=self.pages.__getitem__, now=self.now)
+        self.docs = self.documents(self.pages.__getitem__)
         self.inbox = Inbox(documents=self.docs, clock=self)
+
+    def drop_test_schema(self) -> None:
+        from api.tickets.postgres import dispose_ticket_engines
+
+        dispose_ticket_engines()
+        with connect(os.environ["RTC_TEST_DATABASE_URL"]) as connection:
+            connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(self.schema))
+
+    def documents(self, fetch, *, sources=(), section_versions=(), answer=None) -> TrtcDocuments:
+        return TrtcDocuments(
+            PostgresDocumentIndex(self.dsn, sources, section_versions),
+            fetch=fetch, now=self.now, answer=answer,
+        )
 
     def now(self):
         return self.now_at
@@ -227,7 +249,7 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
                 raise TimeoutError
             return reading_page(JOIN)
 
-        inbox = Inbox(documents=TrtcDocuments(self.index, fetch=fetch, now=self.now), clock=self)
+        inbox = Inbox(documents=self.documents(fetch), clock=self)
         older = await inbox.submit(Letter(customer="Old read", body=CASES[6].question), acknowledge=True)
         try:
             self.assertTrue(await asyncio.to_thread(first_read.wait, 1))
@@ -239,11 +261,14 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(view.replies[0].citation)
 
     async def test_unreadable_index_leaves_saved_ticket_in_support_queue(self):
-        self.index.write_text("not a database", encoding="utf-8")
-        ticket, view = await self.ask(CASES[6].question)
+        inbox = Inbox(documents=TrtcDocuments(
+            PostgresDocumentIndex("postgresql://rtc@/none?host=/tmp/rtc-no-such-socket", (), ()),
+            fetch=self.pages.__getitem__, now=self.now,
+        ), clock=self)
+        ticket, view = await self.ask(CASES[6].question, inbox)
         self.assertEqual(view.messages[0].body, CASES[6].question)
         self.assertIsNone(view.replies[0].citation)
-        self.assertEqual(self.inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
+        self.assertEqual(inbox.get(ticket.id, self.person).pending.reason, "documentation-unopened")
 
     async def test_web_search_uses_imported_pages_on_an_unmapped_question(self):
         urls = ("https://trtc.io/document/35166", "https://trtc.io/document/59655")
@@ -273,7 +298,7 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
             ) for quote in quotes]
             return DocumentAnswer(answer=" ".join(quotes), evidence=evidence)
 
-        docs = TrtcDocuments(self.index, fetch=self.pages.__getitem__, now=self.now, sources=urls, answer=answer)
+        docs = self.documents(self.pages.__getitem__, sources=urls, answer=answer)
         await asyncio.to_thread(docs.reimport)
         inbox = Inbox(documents=docs, clock=self)
         auth_question = "How do I generate a temporary UserSig and then generate one for production?\nSDKSecretKey=fixture-secret"
@@ -317,8 +342,8 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(quote, passages[0].text)
             return DocumentAnswer(answer=quote, evidence=[DocumentEvidence(excerpt=0, quote=quote)])
 
-        docs = TrtcDocuments(
-            self.index, fetch=self.pages.__getitem__, now=self.now, sources=(url,), answer=answer,
+        docs = self.documents(
+            self.pages.__getitem__, sources=(url,), answer=answer,
             section_versions=(SectionVersion(url, "Only subscribe while visible", (5, 4, 0)),),
         )
         await asyncio.to_thread(docs.reimport)
@@ -365,7 +390,9 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
                         await release.wait()
                         return evidence
 
-                documents = LateDocuments(self.index, fetch=self.pages.__getitem__, now=self.now)
+                documents = LateDocuments(
+                    PostgresDocumentIndex(self.dsn, (), ()), fetch=self.pages.__getitem__, now=self.now,
+                )
                 inbox = Inbox(documents=documents, clock=self, wait_limit=0.03)
                 ticket, view = await self.ask(CASES[6].question, inbox)
                 await asyncio.wait_for(ready.wait(), 1)

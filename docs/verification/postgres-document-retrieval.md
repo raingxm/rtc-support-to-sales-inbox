@@ -6,14 +6,12 @@
 
 ```bash
 .venv/bin/python -m tests.evaluate_document_search \
-  --backend both \
-  --index .rtc-docs/passages.sqlite3 \
-  --stage-from-index \
+  --include-holdouts \
   --candidate-limits 12,24,48,96,128,192 \
   --scale-factors 1,5,10,20
 ```
 
-评测将 `.rtc-docs/passages.sqlite3` 中已导入的 20 页官方阅读页（共 205 个段落）原样导入 PostgreSQL 临时隔离 schema，保证 SQLite FTS5 与 PostgreSQL 全文候选 + 应用层 BM25 重排跑在同一份语料快照、同一套 SDK 最低版本规则与同一批题目上。
+下面的 SQLite 对照是当时的验收记录。公开文档后来只保留 PostgreSQL，评测脚本把已导入的官方阅读页复制到临时隔离 schema 后再检索。见 [ADR 0015](../adr/0015-public-documents-use-postgresql.md)。
 
 ## 15 道基线题：SQLite 与 PostgreSQL 对照
 
