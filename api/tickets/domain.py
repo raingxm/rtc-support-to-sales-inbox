@@ -307,6 +307,11 @@ class Ticket(TicketContent):
             update["reply_draft"] = prior_draft
         return self.model_copy(update=update)
 
+    def stop_waiting(self, started: "Ticket") -> "Ticket":
+        if self.reply_revision != started.reply_revision:
+            return self
+        return self.model_copy(update={"pending_reason": STOPPED_WAITING, "awaiting_reply": False})
+
     def with_support_reply(self, reply: Reply, expected_revision: int | None) -> "Ticket":
         if expected_revision is not None and expected_revision != self.reply_revision:
             raise ReplyContextChanged
