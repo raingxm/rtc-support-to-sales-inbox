@@ -164,12 +164,9 @@ class Inbox:
         return _Settled(draft.title, triage, page, checked_documents)
 
     async def _stop(self, started: Ticket) -> Ticket:
-        def stop(latest: Ticket) -> Ticket:
-            if latest.reply_revision != started.reply_revision:
-                return latest
-            return latest.model_copy(update={"pending_reason": STOPPED_WAITING, "awaiting_reply": False})
-
-        return self._present(await asyncio.to_thread(self._store.update, started.id, stop))
+        return self._present(await asyncio.to_thread(
+            self._store.update, started.id, lambda latest: latest.stop_waiting(started),
+        ))
 
     def _remaining_wait(self, ticket: Ticket) -> float:
         spoken_at = ticket.messages[-1].spoken_at

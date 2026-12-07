@@ -127,7 +127,7 @@ class PostgresTicketStore:
         with self._connect() as connection:
             connection.execute("DELETE FROM rtc_tickets WHERE id = %s", (ticket_id,))
 
-    def _persist_handoff(self, connection: Connection, previous: Ticket, ticket: Ticket) -> bool:
+    def _handoff_accepted(self, connection: Connection, previous: Ticket, ticket: Ticket) -> bool:
         previous_owner = _owner(previous)
         owner = _owner(ticket)
         if (
@@ -161,7 +161,7 @@ class PostgresTicketStore:
         return True
 
     def _write(self, connection: Connection, previous: Ticket, ticket: Ticket) -> Ticket:
-        if not self._persist_handoff(connection, previous, ticket):
+        if not self._handoff_accepted(connection, previous, ticket):
             stored = connection.execute(_SELECT_TICKETS + "WHERE t.id = %s", (ticket.id,)).fetchone()
             assert stored is not None
             return _ticket(stored)
