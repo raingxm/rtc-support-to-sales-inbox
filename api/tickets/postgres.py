@@ -302,7 +302,7 @@ class PostgresTicketStore:
             if record is None:
                 raise TicketNotFound(ticket_id)
             latest = _to_ticket(record)
-            updated = change(latest, TicketWrite(session, self._database_url))
+            updated = change(latest, TicketWrite(session))
             if updated is latest:
                 return latest
             stored = self._write(session, latest, updated)

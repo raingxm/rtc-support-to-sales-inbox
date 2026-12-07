@@ -94,4 +94,4 @@ To run the Python tests, set `RTC_TEST_DATABASE_URL` to a development database w
 
 Document checks in `npm run verify` need PostgreSQL. Set `RTC_TEST_DATABASE_URL` or `DATABASE_URL` when the event-stream database is unset. The fixture keeps those passages in an isolated schema.
 
-To exercise the event stream against two API processes, set `RTC_PLAYWRIGHT_DATABASE_URL` to an empty disposable PostgreSQL database. Then run `npm run verify`. Playwright starts the second API on port 8101. Both API processes share that database for tickets and public documents, and leave their test rows there.
+To exercise the event stream against two API processes, set `RTC_PLAYWRIGHT_DATABASE_URL` to an empty disposable PostgreSQL database. Then run `npm run verify`. Playwright starts the second API on port 8101. Both API processes share the `rtc_playwright` schema on that database for tickets and public documents, and leave their test rows there.

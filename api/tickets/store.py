@@ -11,7 +11,6 @@ class TicketWrite:
     """The open PostgreSQL transaction for one ticket write."""
 
     session: object
-    database_url: str
 
 
 class TicketStore(Protocol):

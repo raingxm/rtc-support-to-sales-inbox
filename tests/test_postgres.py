@@ -1002,7 +1002,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertEqual(waiting.pending.reason, "documentation-unopened")
         self.assertEqual(waiting.pending.waiting_seconds, 45)
 
-    def test_alembic_creates_four_ticket_tables_in_the_search_path(self) -> None:
+    def test_alembic_creates_ticket_and_document_tables_in_the_search_path(self) -> None:
         PostgresTicketStore(self.dsn)
         with connect(self.dsn) as connection:
             tables = {

@@ -43,7 +43,6 @@ class ControlledDocuments(TrtcDocuments):
         return await super().open_turn(messages)
 
 
-_database_url = getenv("RTC_PLAYWRIGHT_DATABASE_URL")
 _auth_url = "https://trtc.io/document/35166"
 _auth_quotes = (
     "Generate a temporary UserSig in the TRTC console when testing locally.",
@@ -60,6 +59,22 @@ def answer_from_fixture(messages, excerpts):
     )
 
 
+def _schema_dsn(database_url: str, schema_name: str, *, drop: bool) -> str:
+    schema = sql.Identifier(schema_name)
+    with connect(database_url) as connection:
+        connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+    if drop:
+        def drop_schema() -> None:
+            from api.tickets.postgres import dispose_ticket_engines
+
+            dispose_ticket_engines()
+            with connect(database_url) as connection:
+                connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
+
+        atexit.register(drop_schema)
+    return make_conninfo(database_url, options=f"-c search_path={schema.as_string()}")
+
+
 def _document_dsn() -> str:
     shared = getenv("RTC_PLAYWRIGHT_DATABASE_URL")
     database_url = shared or getenv("RTC_TEST_DATABASE_URL") or getenv("DATABASE_URL") or ""
@@ -69,26 +84,16 @@ def _document_dsn() -> str:
             "RTC_TEST_DATABASE_URL, or DATABASE_URL."
         )
     if shared:
-        return shared
-    schema = sql.Identifier(f"rtc_playwright_{uuid4().hex}")
-    with connect(database_url) as connection:
-        connection.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
-
-    def drop() -> None:
-        from api.tickets.postgres import dispose_ticket_engines
-
-        dispose_ticket_engines()
-        with connect(database_url) as connection:
-            connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
-
-    atexit.register(drop)
-    return make_conninfo(database_url, options=f"-c search_path={schema.as_string()}")
+        return _schema_dsn(database_url, "rtc_playwright", drop=False)
+    return _schema_dsn(database_url, f"rtc_playwright_{uuid4().hex}", drop=True)
 
 
+_document_database_url = _document_dsn()
+_database_url = _document_database_url if getenv("RTC_PLAYWRIGHT_DATABASE_URL") else None
 _pages = reading_pages()
 _pages[_auth_url] = reading_page(*_auth_quotes)
 _documents = ControlledDocuments(
-    PostgresDocumentIndex(_document_dsn(), (_auth_url,), ()),
+    PostgresDocumentIndex(_document_database_url, (_auth_url,), ()),
     fetch=_pages.__getitem__, answer=answer_from_fixture,
 )
 _documents.reimport()
