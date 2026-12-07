@@ -6,6 +6,8 @@ Create Date: 2026-12-07
 """
 
 from alembic import op
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR
 
 revision = "0002_public_documents"
 down_revision = "0001_relational_tickets"
@@ -14,50 +16,50 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.execute("""
-        CREATE TABLE rtc_document_pages (
-            url text PRIMARY KEY,
-            check_started bigint NOT NULL,
-            check_applied bigint NOT NULL DEFAULT 0,
-            verified_at timestamptz
-        )
-    """)
-    op.execute("""
-        CREATE TABLE rtc_document_passages (
-            url text NOT NULL REFERENCES rtc_document_pages(url),
-            ordinal integer NOT NULL,
-            section text NOT NULL,
-            quote text NOT NULL,
-            language text NOT NULL,
-            minimum_version integer[],
-            heading_terms text[] NOT NULL,
-            body_terms text[] NOT NULL,
-            search_vector tsvector NOT NULL,
-            PRIMARY KEY (url, ordinal)
-        )
-    """)
-    op.execute("""
-        CREATE INDEX rtc_document_passages_fts
-        ON rtc_document_passages USING GIN (search_vector)
-    """)
-    op.execute("""
-        CREATE TABLE rtc_document_quotes (
-            key text NOT NULL,
-            url text NOT NULL REFERENCES rtc_document_pages(url),
-            quote text NOT NULL,
-            PRIMARY KEY (key, url)
-        )
-    """)
-    op.execute("""
-        CREATE TABLE rtc_document_revisions (
-            id integer PRIMARY KEY CHECK (id = 1),
-            revision bigint NOT NULL
-        )
-    """)
+    op.create_table(
+        "rtc_document_pages",
+        sa.Column("url", sa.Text, primary_key=True),
+        sa.Column("check_started", sa.BigInteger, nullable=False),
+        sa.Column("check_applied", sa.BigInteger, nullable=False, server_default=sa.text("0")),
+        sa.Column("verified_at", sa.DateTime(timezone=True)),
+    )
+    op.create_table(
+        "rtc_document_passages",
+        sa.Column("url", sa.Text, sa.ForeignKey("rtc_document_pages.url"), nullable=False),
+        sa.Column("ordinal", sa.Integer, nullable=False),
+        sa.Column("section", sa.Text, nullable=False),
+        sa.Column("quote", sa.Text, nullable=False),
+        sa.Column("language", sa.Text, nullable=False),
+        sa.Column("minimum_version", ARRAY(sa.Integer)),
+        sa.Column("heading_terms", ARRAY(sa.Text), nullable=False),
+        sa.Column("body_terms", ARRAY(sa.Text), nullable=False),
+        sa.Column("search_vector", TSVECTOR, nullable=False),
+        sa.PrimaryKeyConstraint("url", "ordinal"),
+    )
+    op.create_index(
+        "rtc_document_passages_fts",
+        "rtc_document_passages",
+        ["search_vector"],
+        postgresql_using="gin",
+    )
+    op.create_table(
+        "rtc_document_quotes",
+        sa.Column("key", sa.Text, nullable=False),
+        sa.Column("url", sa.Text, sa.ForeignKey("rtc_document_pages.url"), nullable=False),
+        sa.Column("quote", sa.Text, nullable=False),
+        sa.PrimaryKeyConstraint("key", "url"),
+    )
+    op.create_table(
+        "rtc_document_revisions",
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("revision", sa.BigInteger, nullable=False),
+        sa.CheckConstraint("id = 1", name="document_revision_singleton"),
+    )
 
 
 def downgrade() -> None:
-    op.execute("DROP TABLE IF EXISTS rtc_document_quotes")
-    op.execute("DROP TABLE IF EXISTS rtc_document_passages")
-    op.execute("DROP TABLE IF EXISTS rtc_document_revisions")
-    op.execute("DROP TABLE IF EXISTS rtc_document_pages")
+    op.drop_table("rtc_document_quotes")
+    op.drop_table("rtc_document_revisions")
+    op.drop_index("rtc_document_passages_fts", table_name="rtc_document_passages")
+    op.drop_table("rtc_document_passages")
+    op.drop_table("rtc_document_pages")
