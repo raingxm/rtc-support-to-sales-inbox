@@ -1,9 +1,13 @@
+import atexit
 import asyncio
 from collections.abc import Sequence
 from os import getenv
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from uuid import uuid4
 
+from psycopg import connect, sql
+from psycopg.conninfo import make_conninfo
+
+from api.documents.postgres_documents import PostgresDocumentIndex
 from api.documents.trtc_documents import TrtcDocuments
 from api.http.app import create_app
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
@@ -39,8 +43,6 @@ class ControlledDocuments(TrtcDocuments):
         return await super().open_turn(messages)
 
 
-_index = TemporaryDirectory()
-_database_url = getenv("RTC_PLAYWRIGHT_DATABASE_URL")
 _auth_url = "https://trtc.io/document/35166"
 _auth_quotes = (
     "Generate a temporary UserSig in the TRTC console when testing locally.",
@@ -57,10 +59,42 @@ def answer_from_fixture(messages, excerpts):
     )
 
 
+def _schema_dsn(database_url: str, schema_name: str, *, drop: bool) -> str:
+    schema = sql.Identifier(schema_name)
+    with connect(database_url) as connection:
+        connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+    if drop:
+        def drop_schema() -> None:
+            from api.tickets.postgres import dispose_ticket_engines
+
+            dispose_ticket_engines()
+            with connect(database_url) as connection:
+                connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
+
+        atexit.register(drop_schema)
+    return make_conninfo(database_url, options=f"-c search_path={schema.as_string()}")
+
+
+def _document_dsn() -> str:
+    shared = getenv("RTC_PLAYWRIGHT_DATABASE_URL")
+    database_url = shared or getenv("RTC_TEST_DATABASE_URL") or getenv("DATABASE_URL") or ""
+    if not database_url:
+        raise RuntimeError(
+            "Public documents use PostgreSQL. Set RTC_PLAYWRIGHT_DATABASE_URL, "
+            "RTC_TEST_DATABASE_URL, or DATABASE_URL."
+        )
+    if shared:
+        return _schema_dsn(database_url, "rtc_playwright", drop=False)
+    return _schema_dsn(database_url, f"rtc_playwright_{uuid4().hex}", drop=True)
+
+
+_document_database_url = _document_dsn()
+_database_url = _document_database_url if getenv("RTC_PLAYWRIGHT_DATABASE_URL") else None
 _pages = reading_pages()
 _pages[_auth_url] = reading_page(*_auth_quotes)
 _documents = ControlledDocuments(
-    Path(_index.name) / "docs.sqlite3", fetch=_pages.__getitem__, sources=(_auth_url,), answer=answer_from_fixture,
+    PostgresDocumentIndex(_document_database_url, (_auth_url,), ()),
+    fetch=_pages.__getitem__, answer=answer_from_fixture,
 )
 _documents.reimport()
 app = create_app(

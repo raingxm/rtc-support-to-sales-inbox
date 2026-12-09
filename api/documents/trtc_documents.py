@@ -5,10 +5,8 @@ import asyncio
 import gzip
 import os
 import re
-import sqlite3
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
@@ -19,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from psycopg import Error as PostgresError
 
-from api.documents.document_search import SearchExcerpt, SdkVersion, SectionVersion, create_index, replace_page, search, verified_at, web_corpus
+from api.documents.document_search import SearchExcerpt, SdkVersion, web_corpus
 from api.documents.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
 from api.documents.trtc_topics import PASSAGES, candidates, clarification, is_chinese, web_corpus_applies, web_sdk_version, web_version_reply
 from api.model_analyzer import DocumentAnswer
@@ -27,7 +25,7 @@ from api.tickets.domain import AnalysisFailed, Citation, Clarification, Document
 
 
 CACHE_LIFETIME = timedelta(hours=48)
-DEFAULT_INDEX = Path(__file__).resolve().parents[2] / ".rtc-docs" / "passages.sqlite3"
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 _MAX_PAGE_BYTES = 2_000_000
 _BLOCKS = {"div", "p", "li", "ol", "ul", "br", "pre", "table", "section", "h2", "h3", "h4"}
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
@@ -143,87 +141,18 @@ class RetrievedPage(DocumentationPage):
 class TrtcDocuments:
     def __init__(
         self,
-        index: Path,
+        index: PostgresDocumentIndex,
         *,
         fetch: Callable[[str], ReadingPage] = fetch_reading_page,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-        sources: Sequence[str] = (),
-        section_versions: Sequence[SectionVersion] = (),
         answer: Callable[[Sequence[str], Sequence[SearchExcerpt]], DocumentAnswer] | None = None,
-        postgres: PostgresDocumentIndex | None = None,
     ) -> None:
         self._index = index
         self._fetch = fetch
         self._now = now
-        self._sources = tuple(dict.fromkeys(sources))
-        self._section_versions = tuple(section_versions)
+        self._sources = index.sources
+        self._section_versions = index.section_versions
         self._answer = answer
-        self._postgres = postgres
-
-    def _connect(self) -> sqlite3.Connection:
-        self._index.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self._index)
-        try:
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS passages (
-                    key TEXT NOT NULL,
-                    url TEXT NOT NULL,
-                    quote TEXT NOT NULL,
-                    verified_at TEXT NOT NULL,
-                    PRIMARY KEY (key, url)
-                )
-            """)
-            if self._sources and self._postgres is None:
-                create_index(connection)
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS reading_checks (
-                    url TEXT PRIMARY KEY,
-                    started INTEGER NOT NULL,
-                    applied INTEGER NOT NULL
-                )
-            """)
-        except sqlite3.Error:
-            connection.close()
-            raise
-        return connection
-
-    def _read(
-        self, connection: sqlite3.Connection, url: str, *, importing: bool = False,
-    ) -> int:
-        # Record when verification starts, including across API and importer processes.
-        with connection:
-            check, = connection.execute("""
-                INSERT INTO reading_checks (url, started, applied) VALUES (?, 1, 0)
-                ON CONFLICT (url) DO UPDATE SET started = started + 1
-                RETURNING started
-            """, (url,)).fetchone()
-        status, parser = self._open_reading_text(url)
-        if parser is None:
-            return status
-        indexed_here = self._postgres is None and url in self._sources
-        sections = parser.sections() if indexed_here else []
-        scope_changed = status == 200 and indexed_here and self._scope_changed(url, sections)
-        if scope_changed:
-            status = 502
-        quotes = self._curated_quotes(url, parser.lines())
-        with connection:
-            accepted = connection.execute(
-                "UPDATE reading_checks SET applied = ? WHERE url = ? AND applied < ?",
-                (check, url, check),
-            ).rowcount
-            if not accepted:
-                return status
-            previous = dict(connection.execute("SELECT key, quote FROM passages WHERE url = ?", (url,)))
-            connection.execute("DELETE FROM passages WHERE url = ?", (url,))
-            checked_at = self._now().isoformat()
-            connection.executemany("INSERT INTO passages VALUES (?, ?, ?, ?)", (
-                (key, url, quote, checked_at) for key, quote in quotes.items()
-                if importing or previous.get(key, quote) == quote
-            ))
-            if indexed_here:
-                # A changed heading invalidates our mapping and the previously indexed evidence.
-                replace_page(connection, url, [] if scope_changed else sections, checked_at)
-        return status
 
     def _open_reading_text(self, url: str) -> tuple[int, _ReadingText | None]:
         page = self._fetch(url)
@@ -247,10 +176,7 @@ class TrtcDocuments:
         )
 
     def _read_page(self, url: str, *, importing: bool = False) -> int:
-        if self._postgres is None:
-            with closing(self._connect()) as connection:
-                return self._read(connection, url, importing=importing)
-        check = self._postgres.begin_check(url)
+        check = self._index.begin_check(url)
         status, parser = self._open_reading_text(url)
         if parser is None:
             return status
@@ -258,20 +184,14 @@ class TrtcDocuments:
         sections = parser.sections() if searchable else []
         scope_changed = status == 200 and searchable and self._scope_changed(url, sections)
         # A changed heading invalidates our mapping and the previously indexed evidence.
-        self._postgres.replace_page(
+        self._index.replace_page(
             url, check, [] if scope_changed else sections, self._now(),
             self._curated_quotes(url, parser.lines()), importing=importing,
         )
         return 502 if scope_changed else status
 
     def _saved_passage(self, key: str, url: str) -> tuple[str, datetime] | None:
-        if self._postgres is not None:
-            return self._postgres.curated(key, url)
-        with closing(self._connect()) as connection:
-            saved = connection.execute(
-                "SELECT quote, verified_at FROM passages WHERE key = ? AND url = ?", (key, url),
-            ).fetchone()
-        return None if saved is None else (saved[0], datetime.fromisoformat(saved[1]))
+        return self._index.curated(key, url)
 
     def _lookup(self, messages: Sequence[str]) -> DocumentationPage | Clarification | None:
         trial_candidates = candidates(messages)
@@ -343,100 +263,58 @@ class TrtcDocuments:
         self, query: str, previous: str, language: str, version: SdkVersion | None,
         *, restrict_versions: bool = True, limit: int = 12,
     ) -> list[SearchExcerpt]:
-        if self._postgres is not None:
-            return self._postgres.search(
-                query, previous, language, version=version, restrict_versions=restrict_versions, limit=limit,
-            )
-        with closing(self._connect()) as connection:
-            return search(
-                connection, query, previous, language, sources=self._sources, version=version,
-                section_versions=self._section_versions if restrict_versions else (), limit=limit,
-            )
+        return self._index.search(
+            query, previous, language, version=version, restrict_versions=restrict_versions, limit=limit,
+        )
 
     async def open_turn(self, messages: Sequence[str]) -> DocumentationPage | Clarification | None:
         if question := clarification(messages):
             return Clarification(question)
         try:
             return await asyncio.to_thread(self._lookup, messages)
-        except (AnalysisFailed, OSError, PostgresError, sqlite3.Error, ValueError):
+        except (AnalysisFailed, OSError, PostgresError, ValueError):
             return None
 
-    def can_publish(self, page: DocumentationPage, now: datetime) -> bool:
+    def can_publish(self, page: DocumentationPage, now: datetime, session: object = None) -> bool:
         if not isinstance(page, (VerifiedPassage, RetrievedPage)):
             return False
         try:
-            if self._postgres is not None:
-                if isinstance(page, RetrievedPage):
-                    return self._postgres.verifies(
-                        [(page.url, page.quote),
-                         *((citation.url, citation.quote) for citation in page.additional_citations)],
-                        page.sdk_version, now - CACHE_LIFETIME,
-                    )
-                return self._postgres.verifies_curated(page.passage_key, page.url, page.quote, now - CACHE_LIFETIME)
-            with closing(self._connect()) as connection:
-                if isinstance(page, RetrievedPage):
-                    for citation in (Citation(url=page.url, quote=page.quote), *page.additional_citations):
-                        if citation.url not in self._sources:
-                            return False
-                        saved = verified_at(
-                            connection, citation.url, citation.quote, page.sdk_version, self._section_versions,
-                        )
-                        if saved is None or now >= datetime.fromisoformat(saved) + CACHE_LIFETIME:
-                            return False
-                    return True
-                saved = connection.execute(
-                    "SELECT verified_at FROM passages WHERE key = ? AND url = ? AND quote = ?",
-                    (page.passage_key, page.url, page.quote),
-                ).fetchone()
-            return saved is not None and now < datetime.fromisoformat(saved[0]) + CACHE_LIFETIME
-        except (OSError, PostgresError, sqlite3.Error, ValueError):
+            if isinstance(page, RetrievedPage):
+                return self._index.verifies(
+                    [(page.url, page.quote),
+                     *((citation.url, citation.quote) for citation in page.additional_citations)],
+                    page.sdk_version, now - CACHE_LIFETIME, session,
+                )
+            return self._index.verifies_curated(page.passage_key, page.url, page.quote, now - CACHE_LIFETIME, session)
+        except (OSError, PostgresError, ValueError):
             return False
 
     def reimport(self) -> int:
         urls = dict.fromkeys([*(url for passage in PASSAGES for url in passage.urls), *sorted(self._sources)])
         failures = []
-        if self._postgres is not None:
-            self._postgres.initialize()
-            for url in urls:
-                status = self._read_page(url, importing=True)
-                if status not in {200, 404, 410}:
-                    failures.append(f"{url} (HTTP {status})")
-            if failures:
-                raise ValueError("Could not refresh: " + ", ".join(failures))
-            return self._postgres.count()
-        with closing(self._connect()) as connection:
-            for url in urls:
-                status = self._read(connection, url, importing=True)
-                if status not in {200, 404, 410}:
-                    failures.append(f"{url} (HTTP {status})")
-            count, = connection.execute("SELECT COUNT(*) FROM passages").fetchone()
+        self._index.initialize()
+        for url in urls:
+            status = self._read_page(url, importing=True)
+            if status not in {200, 404, 410}:
+                failures.append(f"{url} (HTTP {status})")
         if failures:
             raise ValueError("Could not refresh: " + ", ".join(failures))
-        return count
+        return self._index.count()
 
 
 def configured_documents(
     answer: Callable[[Sequence[str], Sequence[SearchExcerpt]], DocumentAnswer] | None = None,
     *, database_url: str = "", fetch: Callable[[str], ReadingPage] = fetch_reading_page,
 ) -> TrtcDocuments:
-    value = os.getenv("RTC_TRTC_DOC_INDEX", "").strip()
+    if not database_url:
+        raise ValueError("DATABASE_URL is required for public documents.")
     enabled = os.getenv("RTC_TRTC_RAG", "").strip() == "1"
-    backend = _document_backend()
-    sources, section_versions = web_corpus() if enabled or backend == "postgres" else ((), ())
+    sources, section_versions = web_corpus()
     return TrtcDocuments(
-        Path(value).expanduser() if value else DEFAULT_INDEX,
+        PostgresDocumentIndex(database_url, sources, section_versions, candidate_limit=_candidate_limit()),
         fetch=fetch,
-        sources=sources, section_versions=section_versions,
         answer=answer if enabled else None,
-        postgres=_postgres_index(database_url, sources, section_versions) if backend == "postgres" else None,
     )
-
-
-def _document_backend() -> str:
-    backend = os.getenv("RTC_TRTC_DOC_BACKEND", "").strip() or "sqlite"
-    if backend not in {"sqlite", "postgres"}:
-        raise ValueError("RTC_TRTC_DOC_BACKEND must be sqlite or postgres.")
-    return backend
 
 
 def _candidate_limit() -> int:
@@ -448,60 +326,27 @@ def _candidate_limit() -> int:
     return int(raw)
 
 
-def _postgres_index(
-    database_url: str, sources: Sequence[str], rules: Sequence[SectionVersion],
-) -> PostgresDocumentIndex:
-    if not database_url:
-        raise ValueError("DATABASE_URL is required for the PostgreSQL document backend.")
-    return PostgresDocumentIndex(database_url, sources, rules, candidate_limit=_candidate_limit())
-
-
 def main() -> None:
     from dotenv import load_dotenv
 
-    load_dotenv(DEFAULT_INDEX.parents[1] / ".env", override=False)
-    parser = argparse.ArgumentParser(description="Refresh the curated TRTC document index.")
-    parser.add_argument("--index", type=Path, help="Override RTC_TRTC_DOC_INDEX for this import.")
-    parser.add_argument("--web-corpus", action="store_true", help="Also index the approved Web SDK reading pages.")
+    load_dotenv(_ENV_FILE, override=False)
+    parser = argparse.ArgumentParser(description="Refresh curated TRTC passages and Web SDK pages in PostgreSQL.")
     parser.add_argument(
-        "--export-sqlite", type=Path, metavar="PATH",
-        help="Export current valid PostgreSQL quotes and passages to a SQLite index for safe rollback.",
+        "--web-corpus", action="store_true",
+        help="Accepted for existing import commands. Approved Web SDK pages are always indexed.",
     )
-    args = parser.parse_args()
-    value = os.getenv("RTC_TRTC_DOC_INDEX", "").strip()
-    index = args.index or (Path(value).expanduser() if value else DEFAULT_INDEX)
+    parser.parse_args()
+    database_url = os.getenv("DATABASE_URL", "").strip()
     try:
-        if args.export_sqlite is not None:
-            if args.index is not None or args.web_corpus:
-                parser.error("--export-sqlite cannot be combined with --index or --web-corpus.")
-            sources, section_versions = web_corpus()
-            postgres = _postgres_index(os.getenv("DATABASE_URL", "").strip(), sources, section_versions)
-            quotes, sections = postgres.export_to_sqlite(args.export_sqlite.expanduser())
-            print(
-                f"Exported {quotes} verified TRTC passages and {sections} searchable sections "
-                f"from PostgreSQL to {args.export_sqlite}."
-            )
-            return
-        use_postgres = _document_backend() == "postgres"
-        if use_postgres and args.index is not None:
-            parser.error("--index is only available with the SQLite document backend.")
-        enabled = use_postgres or args.web_corpus or os.getenv("RTC_TRTC_RAG", "").strip() == "1"
-        sources, section_versions = web_corpus() if enabled else ((), ())
-        postgres = _postgres_index(os.getenv("DATABASE_URL", "").strip(), sources, section_versions) if use_postgres else None
-        source = TrtcDocuments(index, sources=sources, section_versions=section_versions, postgres=postgres)
+        if not database_url:
+            raise ValueError("DATABASE_URL is required for public documents.")
+        sources, section_versions = web_corpus()
+        index = PostgresDocumentIndex(database_url, sources, section_versions, candidate_limit=_candidate_limit())
+        source = TrtcDocuments(index)
         count = source.reimport()
-    except (OSError, PostgresError, sqlite3.Error, ValueError) as error:
+    except (OSError, PostgresError, ValueError) as error:
         parser.exit(1, f"{error}\n")
-    if postgres is not None:
-        print(f"Imported {postgres.quote_count()} verified TRTC passages and {count} searchable sections into PostgreSQL.")
-        return
-    print(f"Imported {count} verified TRTC passages.")
-    if sources:
-        with closing(sqlite3.connect(index)) as connection:
-            pages, sections = connection.execute(
-                "SELECT COUNT(DISTINCT url), COUNT(*) FROM document_passages",
-            ).fetchone()
-        print(f"Searchable Web corpus: {sections} sections across {pages} reading pages.")
+    print(f"Imported {index.quote_count()} verified TRTC passages and {count} searchable sections into PostgreSQL.")
 
 
 if __name__ == "__main__":

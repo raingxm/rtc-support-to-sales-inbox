@@ -7,24 +7,18 @@ from sqlalchemy.orm import Session
 
 from api.db.engine import dispose_engines, get_engine
 from api.db.migrations import upgrade_schema
-from api.documents.postgres_documents import publication_transaction
 from api.http.customer_updates import CHANNEL
 from api.tickets.domain import (
     Citation, CustomerMessage, Reply, Ticket, TicketContent, TicketNotFound, Triage,
 )
 from api.tickets.orm import HandoffRecord, MessageRecord, OperationRecord, TicketRecord
+from api.tickets.store import TicketWrite
 
 _EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def dispose_ticket_engines() -> None:
     dispose_engines()
-
-
-def _driver_connection(session: Session):
-    sa_connection = session.connection()
-    driver = getattr(sa_connection, "driver_connection", None)
-    return driver if driver is not None else sa_connection.connection
 
 
 def _owner(ticket: Ticket) -> str | None:
@@ -302,14 +296,13 @@ class PostgresTicketStore:
             session.commit()
             return stored
 
-    def update(self, ticket_id: str, change: Callable[[Ticket], Ticket]) -> Ticket:
+    def update(self, ticket_id: str, change: Callable[[Ticket, TicketWrite | None], Ticket]) -> Ticket:
         with Session(self._engine) as session:
             record = _load(session, ticket_id, lock=True)
             if record is None:
                 raise TicketNotFound(ticket_id)
             latest = _to_ticket(record)
-            with publication_transaction(self._database_url, _driver_connection(session)):
-                updated = change(latest)
+            updated = change(latest, TicketWrite(session))
             if updated is latest:
                 return latest
             stored = self._write(session, latest, updated)

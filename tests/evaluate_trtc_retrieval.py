@@ -1,10 +1,16 @@
 """Compare keyword candidates with keyword + multilingual vector retrieval."""
 
 import argparse
-import sqlite3
-from contextlib import closing
-from pathlib import Path
+import os
+from uuid import uuid4
 
+from dotenv import load_dotenv
+from pathlib import Path
+from psycopg import connect, sql
+from psycopg.conninfo import make_conninfo
+
+from api.db.engine import get_engine
+from api.db.migrations import upgrade_schema
 from api.documents.trtc_topics import candidates
 from tests.trtc_pilot_cases import CASES
 
@@ -14,24 +20,58 @@ _REVISION = "73908c3438cf03b6a01bcb9611d62b23d0726f08"
 _TOP_K = 5
 
 
+def _isolated_quotes(database_url: str) -> dict[tuple[str, str], str]:
+    with connect(database_url, connect_timeout=5) as source:
+        rows = source.execute(
+            "SELECT key, url, quote FROM rtc_document_quotes ORDER BY key, url"
+        ).fetchall()
+    if not rows:
+        return {}
+    schema = sql.Identifier(f"rtc_eval_{uuid4().hex}")
+    with connect(database_url, connect_timeout=5) as connection:
+        connection.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+    dsn = make_conninfo(database_url, options=f"-c search_path={schema.as_string()}")
+    try:
+        upgrade_schema(get_engine(dsn))
+        with connect(dsn, connect_timeout=5) as dest:
+            pages = sorted({url for _key, url, _quote in rows})
+            dest.executemany(
+                "INSERT INTO rtc_document_pages (url, check_started) VALUES (%s, 1)",
+                [(url,) for url in pages],
+            )
+            dest.executemany(
+                "INSERT INTO rtc_document_quotes (key, url, quote) VALUES (%s, %s, %s)",
+                rows,
+            )
+            stored = dest.execute(
+                "SELECT key, url, quote FROM rtc_document_quotes ORDER BY key, url"
+            ).fetchall()
+        return {(key, url): quote for key, url, quote in stored}
+    finally:
+        from api.tickets.postgres import dispose_ticket_engines
+
+        dispose_ticket_engines()
+        with connect(database_url, connect_timeout=5) as connection:
+            connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(schema))
+
+
 def main() -> None:
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--index", type=Path, required=True, help="An index populated by api.documents.trtc_documents.")
+    parser.add_argument("--database-url", default="", help="PostgreSQL URL (defaults to DATABASE_URL).")
     args = parser.parse_args()
-    if not args.index.is_file():
-        parser.error("Import the TRTC documents before running retrieval evaluation.")
+    database_url = args.database_url.strip() or os.getenv("DATABASE_URL", "").strip() or os.getenv("RTC_TEST_DATABASE_URL", "").strip()
+    if not database_url:
+        parser.error("--database-url, DATABASE_URL, or RTC_TEST_DATABASE_URL is required.")
+    try:
+        corpus = _isolated_quotes(database_url)
+    except Exception as error:
+        parser.exit(1, f"Import curated TRTC passages into PostgreSQL before evaluating.\n{error}\n")
+    if not corpus:
+        parser.error("The PostgreSQL document index has no curated passages.")
 
     from huggingface_hub import snapshot_download
     from model2vec import StaticModel
-
-    with closing(sqlite3.connect(args.index)) as connection:
-        corpus = {
-            (key, url): quote for key, url, quote in connection.execute(
-                "SELECT key, url, quote FROM passages ORDER BY key, url",
-            )
-        }
-    if not corpus:
-        parser.error("The index has no passages.")
 
     model_folder = snapshot_download(
         _ENCODER, revision=_REVISION, allow_patterns=["*.json", "*.safetensors", "README.md"],
