@@ -9,6 +9,8 @@ from uuid import uuid4
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
+from api.db.engine import get_engine
+from api.db.migrations import upgrade_schema
 from api.documents.fetcher import ReadingPage
 from api.documents.postgres import PostgresDocumentIndex
 from api.documents.search import SectionVersion
@@ -71,6 +73,7 @@ class CustomerDocumentTests(unittest.IsolatedAsyncioTestCase):
             connection.execute(sql.SQL("CREATE SCHEMA {}").format(self.schema))
         self.addCleanup(self.drop_test_schema)
         self.dsn = make_conninfo(database_url, options=f"-c search_path={self.schema.as_string()}")
+        upgrade_schema(get_engine(self.dsn))
         self.pages = reading_pages()
         self.now_at = datetime(2026, 11, 19, tzinfo=timezone.utc)
         self.docs = self.documents(self.pages.__getitem__)

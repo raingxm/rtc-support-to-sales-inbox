@@ -7,6 +7,8 @@ from uuid import uuid4
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
+from api.db.engine import get_engine
+from api.db.migrations import upgrade_schema
 from api.documents.postgres import PostgresDocumentIndex
 from api.documents.service import TrtcDocuments
 from api.http.app import create_app
@@ -89,6 +91,7 @@ def _document_dsn() -> str:
 
 
 _document_database_url = _document_dsn()
+upgrade_schema(get_engine(_document_database_url))
 _database_url = _document_database_url if getenv("RTC_PLAYWRIGHT_DATABASE_URL") else None
 _pages = reading_pages()
 _pages[_auth_url] = reading_page(*_auth_quotes)

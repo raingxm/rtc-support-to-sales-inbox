@@ -11,6 +11,8 @@ from pathlib import Path
 
 from psycopg import Error as PostgresError
 
+from api.db.engine import get_engine
+from api.db.migrations import SchemaNotMigrated, verify_schema
 from api.documents.fetcher import ReadingPage, ReadingText, fetch_reading_page
 from api.documents.postgres import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
 from api.documents.search import SdkVersion, SearchExcerpt, web_corpus
@@ -187,7 +189,6 @@ class TrtcDocuments:
     def reimport(self) -> int:
         urls = dict.fromkeys([*(url for passage in PASSAGES for url in passage.urls), *sorted(self._sources)])
         failures = []
-        self._index.initialize()
         for url in urls:
             status = self._read_page(url, importing=True)
             if status not in {200, 404, 410}:
@@ -235,11 +236,12 @@ def main() -> None:
     try:
         if not database_url:
             raise ValueError("DATABASE_URL is required for public documents.")
+        verify_schema(get_engine(database_url))
         sources, section_versions = web_corpus()
         index = PostgresDocumentIndex(database_url, sources, section_versions, candidate_limit=_candidate_limit())
         source = TrtcDocuments(index)
         count = source.reimport()
-    except (OSError, PostgresError, ValueError) as error:
+    except (OSError, PostgresError, SchemaNotMigrated, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Imported {index.quote_count()} verified TRTC passages and {count} searchable sections into PostgreSQL.")
 

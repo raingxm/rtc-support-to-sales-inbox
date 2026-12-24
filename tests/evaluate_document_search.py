@@ -15,6 +15,8 @@ from dotenv import load_dotenv
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
+from api.db.engine import get_engine
+from api.db.migrations import upgrade_schema
 from api.documents.postgres import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
 from api.documents.search import SearchExcerpt, SectionVersion, web_corpus
 from api.documents.service import TrtcDocuments
@@ -161,8 +163,8 @@ def stage_corpus(
             added += len(sections)
             page_no += 1
 
+    upgrade_schema(get_engine(dsn))
     index = PostgresDocumentIndex(dsn, expanded_sources, rules)
-    index.initialize()
     at = datetime.now(timezone.utc)
     for url, sections in by_url.items():
         check = index.begin_check(url)
@@ -174,8 +176,8 @@ def _check_signed_error_code_separation(database_url: str) -> bool:
     neg_url = "https://trtc.io/document/990001"
     pos_url = "https://trtc.io/document/990002"
     with _isolated_schema(database_url) as dsn:
+        upgrade_schema(get_engine(dsn))
         index = PostgresDocumentIndex(dsn, (neg_url, pos_url), ())
-        index.initialize()
         at = datetime.now(timezone.utc)
         index.replace_page(
             neg_url, index.begin_check(neg_url),

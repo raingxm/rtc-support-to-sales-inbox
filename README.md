@@ -56,7 +56,7 @@ A customer returns through that ticket address. The address contains a credentia
 
 Document replies for this pilot do not need `OPENAI_API_KEY`. If you set a model key, the API still uses it for internal triage.
 
-Checked passages live in PostgreSQL with the tickets. Set `DATABASE_URL` before asking a question that needs a documentation reply.
+Checked passages live in PostgreSQL with the tickets. Set `DATABASE_URL` and run `.venv/bin/python -m api.db.migrations` before asking a question that needs a documentation reply.
 
 To search more official Web SDK pages, set `RTC_TRTC_RAG=1` and `OPENAI_API_KEY`. Run `.venv/bin/python -m api.documents.service --web-corpus`. Restart FastAPI.
 
@@ -80,7 +80,13 @@ Set `DATABASE_URL` to a PostgreSQL database. For a local database named `rtc_inb
 DATABASE_URL=postgresql://rtc_inbox:local_password@127.0.0.1:5432/rtc_inbox
 ```
 
-The database user needs permission to create tables in the target schema. Restart FastAPI. It creates the workbench tables, the public-document tables, and inserts the three samples if they are missing. New tickets, original text, quote positions, confirmed handoffs, and checked passages remain after a restart. A repeated confirmation returns the owner saved first.
+Run the database migrations once before starting FastAPI (and before deploying a new release):
+
+```bash
+.venv/bin/python -m api.db.migrations
+```
+
+The migration command creates or upgrades the workbench and public-document tables. FastAPI checks that the schema matches the expected revision at startup without running DDL, so the runtime database user does not need table-creation privileges. Restart FastAPI to insert the three samples if they are missing. New tickets, original text, quote positions, confirmed handoffs, and checked passages remain after a restart. A repeated confirmation returns the owner saved first.
 
 ## Check the workbench
 

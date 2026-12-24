@@ -43,11 +43,8 @@ def get_engine(database_url: str) -> Engine:
 
 
 def dispose_engines() -> None:
-    from api.db.migrations import forget_schema
-
     with _guard:
         engines = list(_engines.values())
         _engines.clear()
     for engine in engines:
-        forget_schema(engine)
         engine.dispose()

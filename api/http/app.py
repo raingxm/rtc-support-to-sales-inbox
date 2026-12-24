@@ -10,6 +10,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from api.db.engine import get_engine
+from api.db.migrations import verify_schema
 from api.documents.service import configured_documents
 from api.http.customer_updates import CustomerUpdates
 from api.model_analyzer import configured_analyzer
@@ -126,10 +128,14 @@ def create_app(
         app.state.staff = configured_staff
         dsn = database_url
         if inbox is not None:
+            if dsn:
+                await asyncio.to_thread(verify_schema, get_engine(dsn))
             opened = inbox
         else:
             if dsn is None:
                 dsn = os.getenv("DATABASE_URL", "").strip()
+            if dsn:
+                await asyncio.to_thread(verify_schema, get_engine(dsn))
             opened = await asyncio.to_thread(_configured_inbox, dsn)
         opened.use_support_names(person.name for person in configured_staff.values())
         app.state.inbox = opened
