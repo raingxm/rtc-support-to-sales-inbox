@@ -11,7 +11,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from api.db.engine import get_engine
-from api.db.migrations import upgrade_schema
 from api.documents.orm import (
     DocumentPageRecord, DocumentPassageRecord, DocumentQuoteRecord, DocumentRevisionRecord,
 )
@@ -75,7 +74,6 @@ class PostgresDocumentIndex:
         self._sources = list(sources)
         self._rules = tuple(rules)
         self._candidate_limit = candidate_limit
-        self._initialized = False
         self._stats = CorpusStatsCache()
 
     @property
@@ -97,18 +95,6 @@ class PostgresDocumentIndex:
     @property
     def stats_loads(self) -> int:
         return self._stats.loads
-
-    def _ready(self) -> None:
-        if not self._initialized:
-            self.initialize()
-
-    def initialize(self) -> None:
-        """Apply Alembic migrations. Table definitions live in api/documents/orm.py and api/db/migrations."""
-        try:
-            upgrade_schema(get_engine(self._database_url))
-        except Exception as error:
-            _raise_driver_error(error)
-        self._initialized = True
 
     @contextmanager
     def _session(
@@ -139,7 +125,6 @@ class PostgresDocumentIndex:
             _raise_driver_error(error)
 
     def begin_check(self, url: str) -> int:
-        self._ready()
         stmt = (
             pg_insert(DocumentPageRecord)
             .values(url=url, check_started=1)
@@ -161,7 +146,6 @@ class PostgresDocumentIndex:
         Searchable passages, their SDK scopes and curated quotes change together with the page's
         verification time, so other instances never see half of a refresh.
         """
-        self._ready()
         language = document_language(url)
         passage_rows = []
         for ordinal, (section, quote) in enumerate(chunk_sections(sections)):
@@ -218,7 +202,6 @@ class PostgresDocumentIndex:
             )
 
     def count(self) -> int:
-        self._ready()
         if not self._sources:
             return 0
         with self._session() as session:
@@ -229,12 +212,10 @@ class PostgresDocumentIndex:
             ).scalar_one()
 
     def quote_count(self) -> int:
-        self._ready()
         with self._session() as session:
             return session.execute(select(func.count()).select_from(DocumentQuoteRecord)).scalar_one()
 
     def curated(self, key: str, url: str) -> tuple[str, datetime] | None:
-        self._ready()
         with self._session() as session:
             row = session.execute(
                 select(DocumentQuoteRecord.quote, DocumentPageRecord.verified_at)
@@ -250,7 +231,6 @@ class PostgresDocumentIndex:
     def verifies_curated(
         self, key: str, url: str, quote: str, verified_after: datetime, session: Session | None = None,
     ) -> bool:
-        self._ready()
         with self._session(session) as active:
             locked = active.execute(
                 select(DocumentPageRecord.url)
@@ -282,7 +262,6 @@ class PostgresDocumentIndex:
         cap = self._candidate_limit if candidate_limit is None else candidate_limit
         if cap < 1:
             return [], []
-        self._ready()
         expression = " | ".join(f"'{term}'" for term in terms)
         with self._session(repeatable_read=True) as session:
             # Candidates and BM25 statistics must describe the same committed corpus revision.
@@ -332,7 +311,6 @@ class PostgresDocumentIndex:
     def diagnose_miss(
         self, urls: Sequence[str], quote: str, version: SdkVersion | None, candidates: Sequence[SearchExcerpt],
     ) -> str:
-        self._ready()
         allowed = [url for url in urls if url in self._sources] if urls else list(self._sources)
         if any(item.url in allowed and quote in item.text for item in candidates):
             return "outside top 12"
@@ -372,7 +350,6 @@ class PostgresDocumentIndex:
         self, citations: Sequence[tuple[str, str]], version: SdkVersion | None, verified_after: datetime,
         session: Session | None = None,
     ) -> bool:
-        self._ready()
         urls, quotes = zip(*citations, strict=True)
         distinct_urls = sorted(set(urls))
         with self._session(session) as active:

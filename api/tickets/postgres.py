@@ -6,7 +6,6 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from api.db.engine import dispose_engines, get_engine
-from api.db.migrations import upgrade_schema
 from api.http.customer_updates import CHANNEL
 from api.tickets.domain import (
     Citation, CustomerMessage, Reply, Ticket, TicketContent, TicketNotFound, Triage,
@@ -252,7 +251,6 @@ class PostgresTicketStore:
     def __init__(self, database_url: str) -> None:
         self._database_url = database_url
         self._engine = get_engine(database_url)
-        upgrade_schema(self._engine)
 
     def seed(self, samples: Sequence[Ticket]) -> None:
         with Session(self._engine) as session:

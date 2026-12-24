@@ -16,6 +16,9 @@ from psycopg.conninfo import make_conninfo
 from psycopg.errors import LockNotAvailable, UniqueViolation
 from uvicorn import Config, Server
 
+from api.db.engine import get_engine
+from api.db.migrations import SchemaNotMigrated, upgrade_schema, verify_schema
+from api.db.migrations.__main__ import main as migrate_cli
 from api.documents.fetcher import ReadingPage
 from api.documents.postgres import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
 from api.documents.search import SectionVersion
@@ -58,6 +61,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
             connection.execute(sql.SQL("CREATE SCHEMA {}").format(self.schema))
         self.addCleanup(self.drop_test_schema)
         self.dsn = make_conninfo(_TEST_DATABASE_URL, options=f"-c search_path={self.schema.as_string()}")
+        upgrade_schema(get_engine(self.dsn))
 
     def drop_test_schema(self) -> None:
         from api.tickets.postgres import dispose_ticket_engines
@@ -568,7 +572,6 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
 
         index = PostgresDocumentIndex(self.dsn, (url_a, url_b, unindexed_url), rules)
         self.assertEqual(index.candidate_limit, DEFAULT_CANDIDATE_LIMIT)
-        index.initialize()
         index.replace_page(
             url_a, index.begin_check(url_a),
             [
@@ -1207,6 +1210,43 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertEqual(after[0][3], _PILOT)
         self.assertEqual([row[2] for row in after], ["customer", "reply"])
         self.assertEqual(after[1][3], "I'll check the recording failure.")
+
+    async def test_startup_verifies_schema_without_running_ddl_and_cli_migrates_to_head(self) -> None:
+        fresh_schema = sql.Identifier(f"rtc_fresh_{uuid4().hex}")
+        with connect(_TEST_DATABASE_URL) as connection:
+            connection.execute(sql.SQL("CREATE SCHEMA {}").format(fresh_schema))
+        def drop_fresh_schema() -> None:
+            from api.tickets.postgres import dispose_ticket_engines
+
+            dispose_ticket_engines()
+            with connect(_TEST_DATABASE_URL) as connection:
+                connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(fresh_schema))
+
+        self.addCleanup(drop_fresh_schema)
+        fresh_dsn = make_conninfo(_TEST_DATABASE_URL, options=f"-c search_path={fresh_schema.as_string()}")
+
+        with self.assertRaises(SchemaNotMigrated):
+            verify_schema(get_engine(fresh_dsn))
+
+        app = create_app(staff={"test-token": _SUPPORT}, database_url=fresh_dsn)
+        with self.assertRaises(SchemaNotMigrated):
+            async with app.router.lifespan_context(app):
+                pass
+
+        with connect(fresh_dsn) as connection:
+            tables_before = connection.execute(
+                """
+                SELECT table_name FROM information_schema.tables
+                WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
+                """
+            ).fetchall()
+        self.assertEqual(tables_before, [])
+
+        migrate_cli(["--database-url", fresh_dsn])
+        verify_schema(get_engine(fresh_dsn))
+
+        async with app.router.lifespan_context(app):
+            self.assertEqual(len(app.state.inbox.list_tickets(_SUPPORT)), len(SAMPLES))
 
 
 class _Clock:
