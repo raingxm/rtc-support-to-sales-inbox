@@ -16,9 +16,10 @@ from psycopg.conninfo import make_conninfo
 from psycopg.errors import LockNotAvailable, UniqueViolation
 from uvicorn import Config, Server
 
-from api.documents.document_search import SectionVersion
-from api.documents.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
-from api.documents.trtc_documents import ReadingPage, TrtcDocuments, configured_documents
+from api.documents.fetcher import ReadingPage
+from api.documents.postgres import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
+from api.documents.search import SectionVersion
+from api.documents.service import TrtcDocuments, configured_documents
 from api.http.app import create_app
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
 from api.tickets.domain import (
@@ -1221,19 +1222,23 @@ class _Clock:
 
 class TicketStorageBoundaryTest(TestCase):
     def test_domain_and_http_do_not_own_ticket_tables_or_sessions(self) -> None:
-        roots = [
+        non_storage_roots = [
             Path("api/tickets/domain.py"),
             Path("api/tickets/inbox.py"),
             Path("api/tickets/store.py"),
             Path("api/http/app.py"),
             Path("api/http/customer_updates.py"),
-            Path("api/documents"),
+            Path("api/documents/service.py"),
+            Path("api/documents/fetcher.py"),
+            Path("api/documents/search.py"),
+            Path("api/documents/topics.py"),
         ]
         offenders = []
-        for root in roots:
-            paths = [root] if root.is_file() else root.rglob("*.py")
-            for path in paths:
-                source = path.read_text()
-                if "sqlalchemy" in source or "Session(" in source or "rtc_ticket_messages" in source:
-                    offenders.append(str(path))
+        for path in non_storage_roots:
+            source = path.read_text()
+            if "sqlalchemy" in source or "Session(" in source or "rtc_ticket_messages" in source:
+                offenders.append(str(path))
+        for path in (Path("api/documents/orm.py"), Path("api/documents/postgres.py")):
+            if "rtc_ticket_messages" in path.read_text():
+                offenders.append(str(path))
         self.assertEqual(offenders, [])

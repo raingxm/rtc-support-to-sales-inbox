@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from api.documents.document_search import SearchExcerpt
+from api.documents.search import SearchExcerpt
 from api.tickets.domain import AnalysisFailed, _Draft
 
 

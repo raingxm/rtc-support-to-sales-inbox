@@ -7,8 +7,8 @@ from uuid import uuid4
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
-from api.documents.postgres_documents import PostgresDocumentIndex
-from api.documents.trtc_documents import TrtcDocuments
+from api.documents.postgres import PostgresDocumentIndex
+from api.documents.service import TrtcDocuments
 from api.http.app import create_app
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
 from api.tickets.domain import Clarification, DocumentationPage, SupportPerson, _Draft
