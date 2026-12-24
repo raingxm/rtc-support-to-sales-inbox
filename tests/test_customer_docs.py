@@ -9,10 +9,11 @@ from uuid import uuid4
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
-from api.documents.document_search import SectionVersion
-from api.documents.postgres_documents import PostgresDocumentIndex
-from api.documents.trtc_documents import ReadingPage, TrtcDocuments
-from api.documents.trtc_topics import PASSAGES, candidates
+from api.documents.fetcher import ReadingPage
+from api.documents.postgres import PostgresDocumentIndex
+from api.documents.search import SectionVersion
+from api.documents.service import TrtcDocuments
+from api.documents.topics import PASSAGES, candidates
 from api.model_analyzer import DocumentAnswer, DocumentEvidence
 from api.tickets.domain import DocumentationPage, Letter, SupportPerson, _Draft
 from api.tickets.inbox import Inbox

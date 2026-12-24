@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
-from api.documents.trtc_documents import configured_documents
+from api.documents.service import configured_documents
 from api.http.customer_updates import CustomerUpdates
 from api.model_analyzer import configured_analyzer
 from api.tickets.domain import (

@@ -1,12 +1,14 @@
-"""Token, chunk, and ranking rules for sections of approved official reading pages."""
+"""Tokenization, chunking, BM25 scoring, and excerpt ranking for official reading pages."""
 
 import json
 import re
-from collections import Counter
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
+from math import log
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 
 
@@ -67,11 +69,85 @@ def query_terms(text: str) -> list[str]:
     return list(dict.fromkeys(document_terms(text)))[:48]
 
 
+def search_vector(heading: Sequence[str], body: Sequence[str]) -> str:
+    """Format weighted lexemes for PostgreSQL tsvector indexing."""
+    positions: dict[str, list[str]] = defaultdict(list)
+    for position, term in enumerate(heading, 1):
+        positions[term].append(f"{position}A")
+    for position, term in enumerate(body, len(heading) + 1):
+        positions[term].append(f"{position}D")
+    return " ".join(f"'{term}':{','.join(offsets)}" for term, offsets in positions.items())
+
+
 @dataclass(frozen=True)
 class SearchExcerpt:
     url: str
     text: str
     section: str
+
+
+@dataclass(frozen=True)
+class CorpusStats:
+    revision: int
+    total: int
+    average_length: float
+    doc_frequencies: Mapping[str, int]
+
+
+class CorpusStatsCache:
+    """Thread-safe BM25 corpus statistics cache keyed by committed corpus revision."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._cached: CorpusStats | None = None
+        self.loads = 0
+
+    @property
+    def revision(self) -> int | None:
+        with self._lock:
+            return None if self._cached is None else self._cached.revision
+
+    def get_or_load(
+        self, revision: int, load_terms: Callable[[], Sequence[tuple[Sequence[str], Sequence[str]]]],
+    ) -> CorpusStats:
+        with self._lock:
+            if self._cached is not None and self._cached.revision == revision:
+                return self._cached
+        rows = load_terms()
+        total = len(rows)
+        average = sum(len(heading) + len(body) for heading, body in rows) / total if total else 0.0
+        frequencies: Counter[str] = Counter()
+        for heading, body in rows:
+            frequencies.update(set(heading) | set(body))
+        stats = CorpusStats(
+            revision=revision, total=total, average_length=average, doc_frequencies=dict(frequencies),
+        )
+        with self._lock:
+            self.loads += 1
+            if self._cached is None or revision >= self._cached.revision:
+                self._cached = stats
+        return stats
+
+
+def bm25_idf(terms: Sequence[str], stats: CorpusStats) -> dict[str, float]:
+    return {
+        term: max(
+            1e-6,
+            log((stats.total - stats.doc_frequencies.get(term, 0) + 0.5)
+                / (stats.doc_frequencies.get(term, 0) + 0.5)),
+        )
+        for term in terms
+    }
+
+
+def bm25_score(heading: Sequence[str], body: Sequence[str], idf: Mapping[str, float], average_length: float) -> float:
+    heading_counts, body_counts = Counter(heading), Counter(body)
+    length_factor = 1.2 * (0.25 + 0.75 * (len(heading) + len(body)) / average_length)
+    score = 0.0
+    for term, weight in idf.items():
+        frequency = 2 * heading_counts[term] + body_counts[term]
+        score += weight * (frequency * 2.2) / (frequency + length_factor)
+    return score
 
 
 def document_language(url: str) -> str:

@@ -8,6 +8,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from api.db.base import Base
+import api.documents.orm  # noqa: F401
 import api.tickets.orm  # noqa: F401
 
 config = context.config

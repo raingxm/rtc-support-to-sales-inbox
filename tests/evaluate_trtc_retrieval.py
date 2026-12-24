@@ -11,7 +11,7 @@ from psycopg.conninfo import make_conninfo
 
 from api.db.engine import get_engine
 from api.db.migrations import upgrade_schema
-from api.documents.trtc_topics import candidates
+from api.documents.topics import candidates
 from tests.trtc_pilot_cases import CASES
 
 

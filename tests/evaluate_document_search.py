@@ -15,10 +15,10 @@ from dotenv import load_dotenv
 from psycopg import connect, sql
 from psycopg.conninfo import make_conninfo
 
-from api.documents.document_search import SearchExcerpt, SectionVersion, web_corpus
-from api.documents.postgres_documents import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
-from api.documents.trtc_documents import TrtcDocuments
-from api.documents.trtc_topics import candidates, is_chinese, web_sdk_version
+from api.documents.postgres import DEFAULT_CANDIDATE_LIMIT, PostgresDocumentIndex
+from api.documents.search import SearchExcerpt, SectionVersion, web_corpus
+from api.documents.service import TrtcDocuments
+from api.documents.topics import candidates, is_chinese, web_sdk_version
 from api.model_analyzer import configured_analyzer
 from api.tickets.domain import Clarification, DocumentationPage
 
