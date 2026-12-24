@@ -1111,7 +1111,7 @@ class PostgresInboxTest(IsolatedAsyncioTestCase):
         self.assertIn("RTC-", generated_id[1])
         self.assertIsNotNone(message_index)
         self.assertIn("message_index IS NOT NULL", message_index[0])
-        self.assertEqual(revision, [("0002_public_documents",)])
+        self.assertEqual(revision, [("0003_trtc_markdown",)])
 
     async def test_deleting_a_ticket_removes_its_conversation_opportunity_and_operations(self) -> None:
         store = PostgresTicketStore(self.dsn)

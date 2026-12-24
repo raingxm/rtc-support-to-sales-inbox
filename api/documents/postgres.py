@@ -3,6 +3,8 @@
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
+from hashlib import sha256
+from typing import Literal
 
 from psycopg import Error as PostgresError
 from sqlalchemy import ARRAY, Integer, cast, delete, func, insert, literal, or_, select, text, update
@@ -18,15 +20,19 @@ from api.documents.search import (
     CorpusStatsCache, SdkVersion, SearchExcerpt, SectionVersion, bm25_idf, bm25_score, chunk_sections,
     document_language, document_terms, heading_terms, query_terms, rank_excerpts, search_vector,
 )
+from api.documents.trtc_markdown import (
+    MarkdownSource, chunk_markdown, content_doc_type, parse_markdown, preferred_doc_type,
+)
 
 
 DEFAULT_CANDIDATE_LIMIT = 96
+IngestOutcome = Literal["added", "updated", "skipped"]
 
 _CANDIDATES_SQL = text("""
     SELECT url, quote, section, language, ordinal, heading_terms, body_terms
     FROM rtc_document_passages
     CROSS JOIN (SELECT CAST(:expression AS tsquery) AS needle) AS query
-    WHERE search_vector @@ needle
+    WHERE source_format = :source_format AND search_vector @@ needle
       AND url = ANY(CAST(:sources AS text[]))
       AND (NOT :restrict_versions OR minimum_version IS NULL OR minimum_version <= CAST(:version AS integer[]))
     ORDER BY ts_rank_cd(ARRAY[0.5, 0.5, 0.5, 1.0]::real[], search_vector, needle) DESC,
@@ -39,11 +45,12 @@ _VERIFY_CITATIONS_SQL = text("""
         SELECT 1 FROM unnest(CAST(:urls AS text[]), CAST(:quotes AS text[])) AS citation(url, quote)
         WHERE NOT EXISTS (
             SELECT 1 FROM rtc_document_passages p JOIN rtc_document_pages USING (url)
-            WHERE p.url = citation.url
+            WHERE p.url = citation.url AND p.source_format = :source_format
               AND p.url = ANY(CAST(:sources AS text[]))
               AND strpos(p.quote, citation.quote) > 0
               AND (p.minimum_version IS NULL OR p.minimum_version <= CAST(:version AS integer[]))
-              AND verified_at > :verified_after
+              AND CASE WHEN p.source_format = 'markdown' THEN markdown_verified_at ELSE verified_at END
+                  > :verified_after
         )
     )
 """)
@@ -66,7 +73,7 @@ def _version_eligible(version: SdkVersion | None):
 class PostgresDocumentIndex:
     def __init__(
         self, database_url: str, sources: Sequence[str], rules: Sequence[SectionVersion],
-        *, candidate_limit: int = DEFAULT_CANDIDATE_LIMIT,
+        *, candidate_limit: int = DEFAULT_CANDIDATE_LIMIT, source_format: Literal["html", "markdown"] = "html",
     ) -> None:
         if candidate_limit < 1:
             raise ValueError("candidate_limit must be at least 1.")
@@ -74,6 +81,7 @@ class PostgresDocumentIndex:
         self._sources = list(sources)
         self._rules = tuple(rules)
         self._candidate_limit = candidate_limit
+        self._source_format = source_format
         self._stats = CorpusStatsCache()
 
     @property
@@ -146,22 +154,7 @@ class PostgresDocumentIndex:
         Searchable passages, their SDK scopes and curated quotes change together with the page's
         verification time, so other instances never see half of a refresh.
         """
-        language = document_language(url)
-        passage_rows = []
-        for ordinal, (section, quote) in enumerate(chunk_sections(sections)):
-            minimum = max((rule.minimum for rule in self._rules if rule.covers(url, section)), default=None)
-            heading, body = heading_terms(section), document_terms(quote)
-            passage_rows.append({
-                "url": url,
-                "ordinal": ordinal,
-                "section": section,
-                "quote": quote,
-                "language": language,
-                "minimum_version": list(minimum) if minimum else None,
-                "heading_terms": heading,
-                "body_terms": body,
-                "search_vector": search_vector(heading, body),
-            })
+        passage_rows = self._passage_rows(url, document_language(url), chunk_sections(sections), "html")
         quotes = dict(quotes or {})
         with self._session() as session:
             applied = session.execute(
@@ -187,19 +180,96 @@ class PostgresDocumentIndex:
                 .where(DocumentPageRecord.url == url)
                 .values(verified_at=at if passage_rows or kept_rows else None)
             )
-            session.execute(delete(DocumentPassageRecord).where(DocumentPassageRecord.url == url))
-            if passage_rows:
-                session.execute(insert(DocumentPassageRecord), passage_rows)
+            self._replace_passages(session, url, "html", passage_rows)
             if kept_rows:
                 session.execute(insert(DocumentQuoteRecord), kept_rows)
-            session.execute(
-                pg_insert(DocumentRevisionRecord)
-                .values(id=1, revision=1)
-                .on_conflict_do_update(
-                    index_elements=[DocumentRevisionRecord.id],
-                    set_={"revision": DocumentRevisionRecord.revision + 1},
+
+    def ingest_markdown(self, source: MarkdownSource, check: int, raw: str, at: datetime) -> IngestOutcome:
+        """Apply a Markdown check without advancing the HTML evidence's verification clock."""
+        digest = sha256(raw.encode("utf-8")).hexdigest()
+        with self._session() as session:
+            page = session.execute(
+                select(DocumentPageRecord).where(DocumentPageRecord.url == source.url).with_for_update()
+            ).scalar_one()
+            if page.markdown_check_applied >= check:
+                return "skipped"
+
+            platforms = sorted(set(page.platforms or ()).union(source.platforms))
+            doc_type = preferred_doc_type(page.doc_type or "general", source.doc_type)
+            page.markdown_check_applied = check
+            page.markdown_verified_at = at
+            outcome: IngestOutcome = "skipped"
+            if page.content_hash != digest:
+                document = parse_markdown(raw)
+                chunks = chunk_markdown(document)
+                if not chunks:
+                    raise ValueError("Markdown document has no body passages.")
+                doc_type = preferred_doc_type(doc_type, content_doc_type(chunks))
+                rows = self._passage_rows(source.url, source.language, chunks, "markdown")
+                for row in rows:
+                    row.update(
+                        chunk_hash=sha256(row["quote"].encode("utf-8")).hexdigest(),
+                        platforms=platforms,
+                        doc_type=doc_type,
+                    )
+                self._replace_passages(session, source.url, "markdown", rows)
+                outcome = "added" if page.content_hash is None else "updated"
+                page.title = document.title or source.title
+                page.description = document.description
+                page.content_hash = digest
+            elif (page.platforms, page.doc_type) != (platforms, doc_type):
+                session.execute(
+                    update(DocumentPassageRecord)
+                    .where(DocumentPassageRecord.url == source.url, DocumentPassageRecord.source_format == "markdown")
+                    .values(platforms=platforms, doc_type=doc_type)
                 )
+                outcome = "updated"
+            page.language = source.language
+            page.platforms = platforms
+            page.doc_type = doc_type
+            return outcome
+
+    def _passage_rows(
+        self, url: str, language: str, chunks: Sequence[tuple[str, str]], source_format: str,
+    ) -> list[dict]:
+        rows = []
+        for ordinal, (section, quote) in enumerate(chunks):
+            minimum = max((rule.minimum for rule in self._rules if rule.covers(url, section)), default=None)
+            # An intact Markdown block can be larger than PostgreSQL's tsvector limits.
+            # Keep the full quote and bound only the terms fed to the index.
+            if source_format == "markdown":
+                heading = [term for term in heading_terms(section[:2000]) if len(term) <= 2000][:512]
+                body = [term for term in document_terms(quote[:40000]) if len(term) <= 2000][:16000 - len(heading)]
+            else:
+                heading, body = heading_terms(section), document_terms(quote)
+            rows.append({
+                "url": url,
+                "source_format": source_format,
+                "ordinal": ordinal,
+                "section": section,
+                "quote": quote,
+                "language": language,
+                "minimum_version": list(minimum) if minimum else None,
+                "heading_terms": heading,
+                "body_terms": body,
+                "search_vector": search_vector(heading, body),
+            })
+        return rows
+
+    def _replace_passages(self, session: Session, url: str, source_format: str, rows: list[dict]) -> None:
+        session.execute(delete(DocumentPassageRecord).where(
+            DocumentPassageRecord.url == url, DocumentPassageRecord.source_format == source_format,
+        ))
+        if rows:
+            session.execute(insert(DocumentPassageRecord), rows)
+        session.execute(
+            pg_insert(DocumentRevisionRecord)
+            .values(id=1, revision=1)
+            .on_conflict_do_update(
+                index_elements=[DocumentRevisionRecord.id],
+                set_={"revision": DocumentRevisionRecord.revision + 1},
             )
+        )
 
     def count(self) -> int:
         if not self._sources:
@@ -208,7 +278,10 @@ class PostgresDocumentIndex:
             return session.execute(
                 select(func.count())
                 .select_from(DocumentPassageRecord)
-                .where(DocumentPassageRecord.url.in_(self._sources))
+                .where(
+                    DocumentPassageRecord.url.in_(self._sources),
+                    DocumentPassageRecord.source_format == self._source_format,
+                )
             ).scalar_one()
 
     def quote_count(self) -> int:
@@ -271,6 +344,7 @@ class PostgresDocumentIndex:
             candidates = session.execute(_CANDIDATES_SQL, {
                 "expression": expression,
                 "sources": self._sources,
+                "source_format": self._source_format,
                 "restrict_versions": restrict_versions,
                 "version": list(version) if version else None,
                 "cap": cap,
@@ -281,7 +355,10 @@ class PostgresDocumentIndex:
                 revision,
                 lambda: session.execute(
                     select(DocumentPassageRecord.heading_terms, DocumentPassageRecord.body_terms)
-                    .where(DocumentPassageRecord.url.in_(self._sources))
+                    .where(
+                        DocumentPassageRecord.url.in_(self._sources),
+                        DocumentPassageRecord.source_format == self._source_format,
+                    )
                 ).all(),
             )
         if not stats.average_length:
@@ -320,6 +397,7 @@ class PostgresDocumentIndex:
                 .select_from(DocumentPassageRecord)
                 .where(
                     DocumentPassageRecord.url.in_(allowed),
+                    DocumentPassageRecord.source_format == self._source_format,
                     func.strpos(DocumentPassageRecord.quote, quote) > 0,
                     _version_eligible(version),
                 )
@@ -331,6 +409,7 @@ class PostgresDocumentIndex:
                 .select_from(DocumentPassageRecord)
                 .where(
                     DocumentPassageRecord.url.in_(allowed),
+                    DocumentPassageRecord.source_format == self._source_format,
                     func.strpos(DocumentPassageRecord.quote, quote) > 0,
                 )
                 .limit(1)
@@ -340,7 +419,10 @@ class PostgresDocumentIndex:
             if probe and session.execute(
                 select(literal(1))
                 .select_from(DocumentPassageRecord)
-                .where(DocumentPassageRecord.url.in_(probe))
+                .where(
+                    DocumentPassageRecord.url.in_(probe),
+                    DocumentPassageRecord.source_format == self._source_format,
+                )
                 .limit(1)
             ).first():
                 return "source indexed, expected text absent"
@@ -365,6 +447,7 @@ class PostgresDocumentIndex:
                 "urls": list(urls),
                 "quotes": list(quotes),
                 "sources": self._sources,
+                "source_format": self._source_format,
                 "version": list(version) if version else None,
                 "verified_after": verified_after,
             }).scalar_one())

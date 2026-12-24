@@ -24,21 +24,37 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _fetch_text(url: str, accept: str, media_types: set[str]) -> tuple[int, bytes]:
+    request = Request(url, headers={"Accept": accept, "User-Agent": "RTC-Pilot-Docs/1.0"})
+    with build_opener(_NoRedirect()).open(request, timeout=8) as response:
+        if response.headers.get_content_type() not in media_types:
+            raise ValueError("Unexpected document content type.")
+        encoding = response.headers.get("Content-Encoding", "identity").lower()
+        if encoding == "gzip":
+            with gzip.GzipFile(fileobj=response) as compressed:
+                body = compressed.read(_MAX_PAGE_BYTES + 1)
+        elif encoding == "identity":
+            body = response.read(_MAX_PAGE_BYTES + 1)
+        else:
+            raise ValueError("Unexpected document content encoding.")
+        if len(body) > _MAX_PAGE_BYTES:
+            raise ValueError("Document exceeds the download size limit.")
+        return response.status, body
+
+
+def fetch_markdown_text(url: str) -> str:
+    status, body = _fetch_text(url, "text/markdown, text/plain", {"text/markdown", "text/plain"})
+    if status != 200:
+        raise ValueError(f"Unexpected HTTP {status}.")
+    return body.decode("utf-8")
+
+
 def fetch_reading_page(url: str) -> ReadingPage:
-    request = Request(url, headers={"Accept": "text/html", "User-Agent": "RTC-Pilot-Docs/1.0"})
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=8) as response:
-            encoding = response.headers.get("Content-Encoding", "identity").lower()
-            if encoding == "gzip":
-                with gzip.GzipFile(fileobj=response) as compressed:
-                    body = compressed.read(_MAX_PAGE_BYTES + 1)
-            elif encoding == "identity":
-                body = response.read(_MAX_PAGE_BYTES + 1)
-            else:
-                return ReadingPage(502)
-            if len(body) > _MAX_PAGE_BYTES or response.headers.get_content_type() != "text/html":
-                return ReadingPage(502)
-            return ReadingPage(response.status, body.decode("utf-8", errors="replace"))
+        status, body = _fetch_text(url, "text/html", {"text/html"})
+        return ReadingPage(status, body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return ReadingPage(502)
     except HTTPError as error:
         with error:
             return ReadingPage(error.code)

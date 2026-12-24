@@ -60,6 +60,22 @@ Checked passages live in PostgreSQL with the tickets. Set `DATABASE_URL` and run
 
 To search more official Web SDK pages, set `RTC_TRTC_RAG=1` and `OPENAI_API_KEY`. Run `.venv/bin/python -m api.documents.service --web-corpus`. Restart FastAPI.
 
+## Ingest the official TRTC Markdown corpus
+
+With a migrated PostgreSQL database in `DATABASE_URL`, run the batch importer from the repository root.
+
+```bash
+source .venv/bin/activate
+python -m api.db.migrations
+python -m api.documents.ingest
+```
+
+The default run reads the Chinese and English product, Web, iOS, Android and Flutter indexes from [trtc.io](https://trtc.io/llms/rtc-engine.txt). A scoped run can use `--languages en --platforms general,web --limit 10 --concurrency 4`. The limit applies after canonical URLs are deduplicated. Locales such as `ja` and `ko` use their corresponding site prefixes when the official indexes are available.
+
+The importer reports discoveries, selected pages, additions, updates, skips, failures and elapsed time. Repeated runs verify unchanged pages without rebuilding their passages. A URL found in multiple indexes keeps the union of its discovered platforms. Failed requests are reported by URL and the command exits nonzero after processing the rest of the batch.
+
+Markdown passages use `source_format = 'markdown'`. They have their own verification timestamp and leave the Web SDK question flow on its HTML evidence while the Markdown corpus is prepared for retrieval.
+
 ## Analyze a new letter
 
 Set `OPENAI_API_KEY` in `.env`. The default model is `gpt-5.4-mini`. Set `OPENAI_MODEL` to use another model. The default base URL is `https://api.openai.com/v1`. For Quanzil, set `OPENAI_BASE_URL` to `https://quanzil.com/v1`. Use a Quanzil key and a model that supports Responses API structured output.

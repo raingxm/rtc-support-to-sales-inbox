@@ -120,7 +120,7 @@ def stage_corpus(
 ) -> tuple[PostgresDocumentIndex, list[str]]:
     with connect(source_dsn, connect_timeout=5) as source:
         rows = source.execute(
-            "SELECT url, section, quote FROM rtc_document_passages ORDER BY url, ordinal"
+            "SELECT url, section, quote FROM rtc_document_passages WHERE source_format = 'html' ORDER BY url, ordinal"
         ).fetchall()
     by_url: dict[str, list[tuple[str, list[str]]]] = {}
     for url, section, quote in rows:
