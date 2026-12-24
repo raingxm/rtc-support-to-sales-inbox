@@ -95,3 +95,25 @@ To run the Python tests, set `RTC_TEST_DATABASE_URL` to a development database w
 Document checks in `npm run verify` need PostgreSQL. Set `RTC_TEST_DATABASE_URL` or `DATABASE_URL` when the event-stream database is unset. The fixture keeps those passages in an isolated schema.
 
 To exercise the event stream against two API processes, set `RTC_PLAYWRIGHT_DATABASE_URL` to an empty disposable PostgreSQL database. Then run `npm run verify`. Playwright starts the second API on port 8101. Both API processes share the `rtc_playwright` schema on that database for tickets and public documents, and leave their test rows there.
+
+### Debug Python tests in PyCharm on Windows
+
+Use the project's Python 3.12 virtual environment in WSL Ubuntu. If you need to set it up, run these commands from the repository root in the Ubuntu terminal.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r api/requirements.txt
+```
+
+For PostgreSQL-backed tests, create a dedicated test database. With PostgreSQL running locally in Ubuntu and a PostgreSQL role matching your WSL username, run this once.
+
+```bash
+sudo -u postgres createdb --owner="$(whoami)" rtc_debug_test
+```
+
+1. In **Settings → Python → Interpreter**, add an existing WSL Ubuntu interpreter and select `.venv/bin/python` using its full WSL path, such as `/mnt/d/repos/github/rtc-support-to-sales-inbox/.venv/bin/python`.
+2. In **Run → Edit Configurations**, add or select a **Python tests → Unittests** configuration. Select the WSL interpreter and set **Working directory** to the repository root.
+3. Set the target type to **module** and enter `tests.test_customer_docs` for the whole file, or append the class and method to debug one test, for example `tests.test_customer_docs.CustomerDocumentTests.test_web_search_uses_imported_pages_on_an_unmapped_question`.
+4. Under **Environment variables**, set `RTC_TEST_DATABASE_URL` to `postgresql://YOUR_WSL_USER@/rtc_debug_test?host=/var/run/postgresql`, replacing `YOUR_WSL_USER` with your PostgreSQL role. The tests create and remove an isolated schema in this database. Keep the app's `DATABASE_URL` pointed at your development database.
+5. Set a breakpoint on a line inside the test method and click **Debug**. If the console shows `OK (skipped=1)` and asks for `RTC_TEST_DATABASE_URL`, check that the variable is set in the configuration you just ran.
