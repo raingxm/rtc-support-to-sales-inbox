@@ -16,6 +16,14 @@ class DocumentPageRecord(Base):
     check_started: Mapped[int] = mapped_column(BigInteger, nullable=False)
     check_applied: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    markdown_check_applied: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    markdown_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    content_hash: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    language: Mapped[str | None] = mapped_column(Text)
+    platforms: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    doc_type: Mapped[str | None] = mapped_column(Text)
 
 
 class DocumentPassageRecord(Base):
@@ -25,10 +33,14 @@ class DocumentPassageRecord(Base):
     )
 
     url: Mapped[str] = mapped_column(Text, ForeignKey("rtc_document_pages.url"), primary_key=True)
+    source_format: Mapped[str] = mapped_column(Text, primary_key=True, server_default="html")
     ordinal: Mapped[int] = mapped_column(Integer, primary_key=True)
     section: Mapped[str] = mapped_column(Text, nullable=False)
     quote: Mapped[str] = mapped_column(Text, nullable=False)
     language: Mapped[str] = mapped_column(Text, nullable=False)
+    chunk_hash: Mapped[str | None] = mapped_column(Text)
+    platforms: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    doc_type: Mapped[str | None] = mapped_column(Text)
     minimum_version: Mapped[list[int] | None] = mapped_column(ARRAY(Integer))
     heading_terms: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
     body_terms: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
